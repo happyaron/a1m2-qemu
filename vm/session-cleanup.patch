@@ -1,0 +1,217 @@
+--- a/1m2-cosim.py
++++ b/1m2-cosim.py
+@@ -120,35 +120,43 @@
+ if "cp-front-media-mask=" not in user_cp_opts:
+     front_opts.append(f"cp-front-media-mask={front_media_mask}")
+ cp_extra = "cp-link=chl_2,cp-link-generic=on,cp-keys=on" + ("," + ",".join(front_opts) if front_opts else "") + (f",timebase-quantum-ns={LOCK}" if LOCK else "") + ("," + user_cp_opts if user_cp_opts else "")
+-ap = subprocess.Popen([str(HERE / "run.sh"), str(int(secs) + 5), str(out / "ap")], env=ap_env)
+-cp = subprocess.Popen([str(HERE / "inputs/1m2-cp.sh"), str(int(secs) + 5), str(out / "cp"), cp_extra], env=cp_env)
++children = []
+ 
+ 
+-def _cleanup(signum=None, frame=None):
+-    for p in (ap, cp):
+-        if p.poll() is None:
+-            try:
+-                p.terminate()
+-            except OSError:
+-                pass
+-    for p in (ap, cp):
++def _cleanup():
++    signal.signal(signal.SIGTERM, signal.SIG_IGN)
++    signal.signal(signal.SIGINT, signal.SIG_IGN)
++    # Each wrapper owns a process group containing its Python runner and QEMU.
++    for child in children:
+         try:
+-            p.wait(timeout=3)
++            os.killpg(child.pid, signal.SIGTERM)
++        except ProcessLookupError:
++            pass
++    # Keep leaders unreaped until the group KILL so their IDs cannot be reused.
++    time.sleep(3)
++    for child in children:
++        try:
++            os.killpg(child.pid, signal.SIGKILL)
++        except ProcessLookupError:
++            pass
++    for child in children:
++        try:
++            child.wait(timeout=1)
+         except subprocess.TimeoutExpired:
+-            try:
+-                p.kill()
+-                p.wait(timeout=2)
+-            except Exception:
+-                pass
++            pass
+     shutil.rmtree(sock_dir, ignore_errors=True)
+-    if signum is not None:
+-        raise SystemExit(0)
+ 
+ 
+-signal.signal(signal.SIGTERM, _cleanup)
+-signal.signal(signal.SIGINT, _cleanup)
++def _stop(signum, frame):
++    raise SystemExit(128 + signum)
++
++
++signal.signal(signal.SIGTERM, _stop)
++signal.signal(signal.SIGINT, _stop)
+ 
+ try:
++    children.append(subprocess.Popen([str(HERE / "run.sh"), str(int(secs) + 5), str(out / "ap")], env=ap_env, start_new_session=True))
++    children.append(subprocess.Popen([str(HERE / "inputs/1m2-cp.sh"), str(int(secs) + 5), str(out / "cp"), cp_extra], env=cp_env, start_new_session=True))
+     def connect(p):
+         for _ in range(200):
+             try:
+--- a/1m2-emu.py
++++ b/1m2-emu.py
+@@ -17,7 +17,7 @@
+ import json
+ import os
+ import re
+-import shutil
++import tempfile
+ import signal
+ import subprocess
+ import sys
+@@ -60,9 +60,11 @@
+     if pid <= 0:
+         return False
+     try:
+-        os.kill(pid, 0)
+-        return True
+-    except ProcessLookupError:
++        # An exited supervisor remains visible to kill(0) until its parent
++        # reaps it. Waiting for readiness in that parent would time out.
++        state = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1][:1]
++        return state != b"Z"
++    except (FileNotFoundError, ProcessLookupError):
+         return False
+     except PermissionError:
+         return True
+@@ -183,7 +185,7 @@
+     return "," + ",".join(parts) if parts else ""
+ 
+ 
+-def _kill_session(sess: dict[str, Any], timeout: float = 6.0) -> None:
++def _kill_session(sess: dict[str, Any], timeout: float = 10.0) -> None:
+     pid = int(sess.get("pid", 0))
+     pgid = int(sess.get("pgid", pid))
+     web_pid = int(sess.get("web_pid", 0) or 0)
+@@ -483,7 +485,7 @@
+         for child in (web_proc, proc):
+             if child is not None:
+                 try:
+-                    child.wait(timeout=4)
++                    child.wait(timeout=8)
+                 except subprocess.TimeoutExpired:
+                     try:
+                         child.kill()
+@@ -557,11 +559,16 @@
+                 f"Pass --restart to reboot with the new inputs, or --name <other> to run a separate session."
+             )
+ 
+-    run_dir = Path(args.run_dir).expanduser().resolve() if args.run_dir else (HERE / "runs" / f"emu-{name}")
+-    if run_dir.exists():
+-        # Archive/clean stale sockets and old run files so a restart starts cleanly
+-        shutil.rmtree(run_dir)
+-    run_dir.mkdir(parents=True, exist_ok=True)
++    # Preserve earlier captures and keep monitor socket names short.
++    if args.run_dir:
++        run_dir = Path(args.run_dir).expanduser().resolve()
++        if run_dir.exists():
++            raise SystemExit(f"error: choose a new run directory: {run_dir}")
++        run_dir.mkdir(parents=True)
++    else:
++        run_dir = Path(tempfile.mkdtemp(prefix="vm-", dir=HERE / "runs"))
++    if len(os.fsencode(run_dir / "ap/monitor.sock")) >= 108:
++        raise SystemExit("error: Unix socket path too long. Use a shorter checkout or --run-dir.")
+ 
+     # Pre-create minimal session stub so _serve populates it immediately
+     _write_json_atomic(_session_file(name), {
+@@ -614,44 +621,49 @@
+         cwd=str(HERE),
+     )
+ 
+-    # Wait briefly for _serve to write its PID into session JSON
+-    sess: dict[str, Any] | None = None
+-    for _ in range(50):
+-        cur = _read_session(name)
+-        if cur and int(cur.get("pid", 0)) == proc.pid:
+-            sess = cur
+-            break
+-        if proc.poll() is not None:
+-            break
+-        time.sleep(0.1)
+-
+-    if sess is None:
+-        tail = (run_dir / "supervisor.log").read_text(errors="replace")[-1000:]
+-        raise SystemExit(f"error: failed to start supervisor for session {name!r}.\n{tail}")
+-
+-    print(
+-        f"[{name}] started persistent AP+CP session (pid={proc.pid}, idle_timeout={args.idle_timeout}s, dir={run_dir})",
+-        file=sys.stderr,
+-        flush=True,
+-    )
+-    if args.web_port:
+-        print(f"[{name}] OSD web viewer: http://127.0.0.1:{args.web_port}", file=sys.stderr, flush=True)
+-
+-    if args.no_wait:
++    try:
++        # Wait briefly for _serve to write its PID into session JSON
++        sess: dict[str, Any] | None = None
++        for _ in range(50):
++            cur = _read_session(name)
++            if cur and int(cur.get("pid", 0)) == proc.pid:
++                sess = cur
++                break
++            if proc.poll() is not None:
++                break
++            time.sleep(0.1)
++
++        if sess is None:
++            tail = (run_dir / "supervisor.log").read_text(errors="replace")[-1000:]
++            raise SystemExit(f"error: failed to start supervisor for session {name!r}.\n{tail}")
++
++        print(
++            f"[{name}] started persistent AP+CP session (pid={proc.pid}, idle_timeout={args.idle_timeout}s, dir={run_dir})",
++            file=sys.stderr,
++            flush=True,
++        )
++        if args.web_port:
++            print(f"[{name}] OSD web viewer: http://127.0.0.1:{args.web_port}", file=sys.stderr, flush=True)
++
++        if args.no_wait:
++            if args.json:
++                print(json.dumps(sess, indent=2))
++            else:
++                print(f"[{name}] booting in background; run `python3 tools/emu.py wait-ready --name {name}` when ready.")
++            return 0
++
++        info = _wait_for_ready(sess, args.boot_timeout)
+         if args.json:
+-            print(json.dumps(sess, indent=2))
++            print(json.dumps({"session": name, "reused": False, "run_dir": str(run_dir), **info}, indent=2))
+         else:
+-            print(f"[{name}] booting in background; run `python3 tools/emu.py wait-ready --name {name}` when ready.")
++            print(f"[{name}] ready in {info['boot_seconds']}s! (keep this session alive for all key/shot checks)")
++            print(f"  screen: {info['screen']}")
++            print(f"  shot:   {info['shot']} ({info['width']}x{info['height']}, non_black={info['non_black']})")
+         return 0
+-
+-    info = _wait_for_ready(sess, args.boot_timeout)
+-    if args.json:
+-        print(json.dumps({"session": name, "reused": False, "run_dir": str(run_dir), **info}, indent=2))
+-    else:
+-        print(f"[{name}] ready in {info['boot_seconds']}s! (keep this session alive for all key/shot checks)")
+-        print(f"  screen: {info['screen']}")
+-        print(f"  shot:   {info['shot']} ({info['width']}x{info['height']}, non_black={info['non_black']})")
+-    return 0
++    except BaseException:
++        # Only this invocation's newly created session belongs to a failed start.
++        _kill_session({"name": name, "pid": proc.pid, "pgid": proc.pid})
++        raise
+ 
+ 
+ def cmd_wait_ready(args: argparse.Namespace) -> int:

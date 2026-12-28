@@ -1,0 +1,52 @@
+--- a/hw/arm/sony-a6700.c
++++ b/hw/arm/sony-a6700.c
+@@ -3897,6 +3897,11 @@
+                                const uint8_t *buf)
+ {
+ #ifdef CONFIG_PIXMAN
++    g_autofree gchar *sensor = NULL;
++    gsize sensor_len = 0;
++    bool sensor_enabled = g_getenv("ILCE_VM_SENSOR") != NULL &&
++                          surf->width == 640 && surf->height == 480 &&
++                          surf->bpp == 2;
+     uint64_t row_bytes = (uint64_t)surf->stride_px * surf->bpp;
+     DisplaySurface *ds;
+     uint8_t *out;
+@@ -3906,6 +3911,11 @@
+     if (!tap->con) {
+         return;
+     }
++    if (sensor_enabled &&
++        (!g_file_get_contents("sensor.rgb", &sensor, &sensor_len, NULL) ||
++         sensor_len != 640 * 480 * 3)) {
++        g_clear_pointer(&sensor, g_free);
++    }
+     ds = qemu_create_displaysurface(surf->width, surf->height);
+     out = surface_data(ds);
+     stride = surface_stride(ds);
+@@ -3918,9 +3928,22 @@
+             unsigned r, g, b;
+ 
+             if (surf->bpp == 2) {
+-                r = ((v >> 12) & 0xF) * 0x11;
+-                g = ((v >> 8) & 0xF) * 0x11;
+-                b = ((v >> 4) & 0xF) * 0x11;
++                unsigned alpha = v & 0xF;
++                unsigned ur = ((v >> 12) & 0xF) * 0x11;
++                unsigned ug = ((v >> 8) & 0xF) * 0x11;
++                unsigned ub = ((v >> 4) & 0xF) * 0x11;
++
++                if (sensor) {
++                    const uint8_t *bg = (const uint8_t *)sensor +
++                                        ((uint64_t)y * 640 + x) * 3;
++                    r = (ur * alpha + bg[0] * (15 - alpha) + 7) / 15;
++                    g = (ug * alpha + bg[1] * (15 - alpha) + 7) / 15;
++                    b = (ub * alpha + bg[2] * (15 - alpha) + 7) / 15;
++                } else {
++                    r = ur;
++                    g = ug;
++                    b = ub;
++                }
+             } else {
+                 r = (v >> 24) & 0xFF;
+                 g = (v >> 16) & 0xFF;

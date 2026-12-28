@@ -1,0 +1,43 @@
+--- a/hw/arm/sony-a6700-cp.c
++++ b/hw/arm/sony-a6700-cp.c
+@@ -1165,6 +1165,7 @@
+     uint32_t region_lo[CP_ADAM_NREGION], region_hi[CP_ADAM_NREGION];  /* hi = 0: clean */
+     uint32_t stig_logged, win_logged, status_logged;
+     uint32_t drive;         /* last 0x01010C50 write (E9428 cycle 2) */
++    bool af_key_high[2];
+ } CpAdam;
+ 
+ static bool cp_adam_on;
+@@ -5486,6 +5487,18 @@
+ }
+ 
+ /* E9428 adam-stub: window, buffers, GPIO wiring and snapshot state (contract at cp_adam_*). */
++/* CP 4.00 XAFON_INT and XS1_BD_INT. P17 is sampled by the handlers.
++ * The bank replays every pin on writes, so pulse only on transitions. */
++static qemu_irq cp_af_irq[2];
++
++static void cp_af_edge(void *opaque, int n, int level)
++{
++    if (cp_adam.af_key_high[n] != !!level) {
++        cp_adam.af_key_high[n] = !!level;
++        qemu_irq_pulse(cp_af_irq[n]);
++    }
++}
++
+ static void cp_adam_create(SonyA6700CpState *s, MemoryRegion *sysmem, DeviceState *gpio,
+                            DeviceState *gic)
+ {
+@@ -5527,6 +5540,13 @@
+         /* CP backs up the pin map at 0x68955e and enables INTID 288.
+          * The ISR at 0x687bf2 notifies the OSPI worker via 0x1549dc.
+          * The boot command strobes P0.6 at 0x1552ce. */
++        static const unsigned af_pin[] = { 6, 13 };
++        for (size_t i = 0; i < ARRAY_SIZE(af_pin); i++) {
++            cp_adam.af_key_high[i] = true;
++            cp_af_irq[i] = qdev_get_gpio_in(gic, 0x120 + af_pin[i] - 32);
++            sysbus_connect_irq(SYS_BUS_DEVICE(gpio), af_pin[i],
++                               qemu_allocate_irq(cp_af_edge, NULL, i));
++        }
+         cp_adam_done = qdev_get_gpio_in(gpio, 17 * 32);
+         cp_adam_done_irq = qdev_get_gpio_in(gic, 0x120 - 32);
+         sysbus_connect_irq(SYS_BUS_DEVICE(gpio), 0,

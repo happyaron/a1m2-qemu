@@ -1,0 +1,162 @@
+--- a/hw/arm/sony-a7m4.c
++++ b/hw/arm/sony-a7m4.c
+@@ -596,24 +596,34 @@
+     unsigned n, i;
+ 
+     a7m4_gen.issues[bank]++;
+-    if (cmd != A6700_PCIEDMA_CMD_LIST) {
+-        why = "not a list command";
+-        goto abort;
+-    }
+-    for (n = 0; n < A7M4_GEN_LIST_MAX; n++) {
+-        uint64_t e = list + (uint64_t)n * A6700_PCIEDMA_LIST_ENTRY;
++    if (cmd == A6700_PCIEDMA_CMD_COPY) {
++        /* ILCE-1M2 uses a single transfer in the command slot on bank B.
++         * Feed it through the same range checks and link completion as a list.
++         */
++        kind[0] = A6700_PCIEDMA_KIND_COPY;
++        len[0] = a6700_pciedma_word(s, base + 0x08);
++        src[0] = a6700_pciedma_reg64(s, base + 0x0c);
++        dst[0] = a6700_pciedma_reg64(s, base + 0x14);
++        n = 1;
++    } else if (cmd == A6700_PCIEDMA_CMD_LIST) {
++        for (n = 0; n < A7M4_GEN_LIST_MAX; n++) {
++            uint64_t e = list + (uint64_t)n * A6700_PCIEDMA_LIST_ENTRY;
+ 
+-        if (!a6700_pciedma_in_ram(s, e, A6700_PCIEDMA_LIST_ENTRY)) {
+-            why = "list outside AP DRAM";
+-            goto abort;
+-        }
+-        kind[n] = a6700_pciedma_ld32(e);
+-        len[n] = a6700_pciedma_ld32(e + 4);
+-        src[n] = a6700_pciedma_ld64(e + 8);
+-        dst[n] = a6700_pciedma_ld64(e + 0x10);
+-        if (kind[n] == A6700_PCIEDMA_KIND_END) {
+-            break;
++            if (!a6700_pciedma_in_ram(s, e, A6700_PCIEDMA_LIST_ENTRY)) {
++                why = "list outside AP DRAM";
++                goto abort;
++            }
++            kind[n] = a6700_pciedma_ld32(e);
++            len[n] = a6700_pciedma_ld32(e + 4);
++            src[n] = a6700_pciedma_ld64(e + 8);
++            dst[n] = a6700_pciedma_ld64(e + 0x10);
++            if (kind[n] == A6700_PCIEDMA_KIND_END) {
++                break;
++            }
+         }
++    } else {
++        why = "unknown DMA command";
++        goto abort;
+     }
+     if (n == 0 || n == A7M4_GEN_LIST_MAX) {
+         why = "empty or unterminated list";
+--- a/hw/arm/sony-a6700-cp.c
++++ b/hw/arm/sony-a6700-cp.c
+@@ -5884,7 +5884,11 @@
+                     "(no state change)", bank ? 'B' : 'A', q);
+         return;
+     }
+-    /* C7: list mode only; the inline form (control 8) is never half-executed. */
++    /* Only the generic link backend also implements inline copies. */
++    if (s->slot[bank][q][0] == 8 && a7m4_cp_link_generic_enabled()) {
++        a7m4_cp_gen_issue(s, bank, q, 0);
++        return;
++    }
+     if (s->slot[bank][q][0] != 0x300) {
+         cp_dmac_log("refused issue bank %c q %u: control 0x%08x is not the "
+                     "list form 0x300 (not half-executed)",
+--- a/hw/arm/sony-a7m4-cp.c
++++ b/hw/arm/sony-a7m4-cp.c
+@@ -346,6 +346,23 @@
+     return cp_link_send(l, CP_LINK_F_READ_REQ, body, sizeof(body));
+ }
+ 
++/* ILCE-1M2 tomco.txt maps 0x33000000..0x7fffffff as DRAM.
++ * Accept only spans backed by a single RAM region in the actual machine.
++ */
++static bool a7m4_cp_gen_ram(uint64_t pa, uint32_t len, bool write)
++{
++    hwaddr xaddr, avail = len;
++    MemoryRegion *mr;
++
++    if (pa >= 0x80000000ULL || len > 0x80000000ULL - pa) {
++        return false;
++    }
++    RCU_READ_LOCK_GUARD();
++    mr = address_space_translate(&address_space_memory, pa, &xaddr,
++                                 &avail, write, MEMTXATTRS_UNSPECIFIED);
++    return memory_region_is_ram(mr) && avail >= len;
++}
++
+ static bool a7m4_cp_gen_issue(CpDmac *s, unsigned bank, uint32_t q, uint64_t llp)
+ {
+     CpLinkChardev *l = s->link;
+@@ -354,15 +371,22 @@
+     unsigned n, i;
+ 
+     a7m4_cp_gen.issues[bank]++;
+-    for (n = 0; n < A7M4_CP_GEN_LIST_MAX; n++) {
+-        if (!cp_dmac_local_ok(llp + n * 0x18ULL, 0x18)) {
+-            a7m4_cp_gen_finish(s, bank, q, false, "list outside CP DRAM");
+-            return false;
+-        }
+-        address_space_rw(&address_space_memory, llp + n * 0x18ULL,
+-                         MEMTXATTRS_UNSPECIFIED, ent[n], 0x18, false);
+-        if (ent[n][0] == 6) {
+-            break;
++    if (s->slot[bank][q][0] == 8) {
++        /* Inline words 2..6 are length, source and destination. */
++        ent[0][0] = 1;
++        memcpy(&ent[0][1], &s->slot[bank][q][2], 5 * sizeof(uint32_t));
++        n = 1;
++    } else {
++        for (n = 0; n < A7M4_CP_GEN_LIST_MAX; n++) {
++            if (!cp_dmac_local_ok(llp + n * 0x18ULL, 0x18)) {
++                a7m4_cp_gen_finish(s, bank, q, false, "list outside CP DRAM");
++                return false;
++            }
++            address_space_rw(&address_space_memory, llp + n * 0x18ULL,
++                             MEMTXATTRS_UNSPECIFIED, ent[n], 0x18, false);
++            if (ent[n][0] == 6) {
++                break;
++            }
+         }
+     }
+     if (n == 0 || n == A7M4_CP_GEN_LIST_MAX) {
+@@ -392,7 +416,7 @@
+             A7m4CpGenPull *pull;
+ 
+             if (i != n - 1 || q >= A7M4_CP_GEN_PULL_MAX || a7m4_cp_gen.pulls[q].used ||
+-                !cp_dmac_local_ok(dst, len) || !l || !l->ready || l->failed) {
++                !a7m4_cp_gen_ram(dst, len, true) || !l || !l->ready || l->failed) {
+                 a7m4_cp_gen_finish(s, bank, q, false, "remote src: not the last entry, "
+                                    "busy, bad dst or link down");
+                 return false;
+@@ -411,7 +435,7 @@
+             }
+             return true;
+         }
+-        if (!cp_dmac_local_ok(src, len)) {
++        if (!a7m4_cp_gen_ram(src, len, false)) {
+             a7m4_cp_gen_finish(s, bank, q, false, "local src outside CP DRAM");
+             return false;
+         }
+@@ -492,7 +516,7 @@
+ 
+     stl_le_p(body + 0, id);
+     if (len == 0 || len > CP_LINK_MAX_PAYLOAD - CP_LINK_READ_RESP_HDR ||
+-        pa >= CP_LINK_DRAM_HIGH || len > CP_LINK_DRAM_HIGH - pa ||
++        !a7m4_cp_gen_ram(pa, len, false) ||
+         address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                            data, len) != MEMTX_OK) {
+         stw_le_p(body + 4, 1);
+@@ -518,7 +542,7 @@
+     unsigned i;
+ 
+     for (i = 0; i < n; i++) {
+-        if (pa[i] >= CP_LINK_DRAM_HIGH || len[i] > CP_LINK_DRAM_HIGH - pa[i]) {
++        if (!a7m4_cp_gen_ram(pa[i], len[i], true)) {
+             cp_link_failf(l, "generic WRITE CP_DRAM PA 0x%" PRIx64 " len %u "
+                           "is outside CP DRAM", pa[i], len[i]);
+             return false;

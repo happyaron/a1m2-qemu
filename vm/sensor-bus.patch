@@ -1,0 +1,67 @@
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -1161,10 +1161,54 @@
+     },
+ };
+ 
++/* Opt-in, single AP test VM. Only the preallocated /setting/frames.bin
++ * extent in its disposable eMMC is shared with the host simulator. */
++static bool vm_camera_sector(SDState *sd, uint64_t addr, uint32_t len, bool wr)
++{
++    static int fd = -1;
++    static uint64_t base;
++    static bool initialized;
++    const size_t size = 4096 + (4 << 20);
++    ssize_t done;
++
++    if (!initialized) {
++        const char *offset = getenv("ILCE_VM_SENSOR");
++        if (offset) {
++            base = g_ascii_strtoull(offset, NULL, 10);
++        }
++        initialized = true;
++    }
++    if (!base || !sd_is_emmc(sd) || addr < base || len > size ||
++        addr - base > size - len) {
++        return false;
++    }
++    if (fd < 0) {
++        struct stat st;
++        fd = open("sensor.bus", O_RDWR | O_NOFOLLOW | O_CLOEXEC);
++        if (fd < 0) {
++            return false;
++        }
++        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != size) {
++            error_report("Invalid sensor.bus in the VM working directory");
++            exit(1);
++        }
++    }
++    done = wr ? pwrite(fd, sd->data, len, addr - base) :
++                pread(fd, sd->data, len, addr - base);
++    if (done != len) {
++        error_report("Short transfer to virtual camera mailbox");
++        exit(1);
++    }
++    return true;
++}
++
+ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
+ {
+     trace_sdcard_read_block(addr, len);
+     addr += sd_part_offset(sd);
++    if (vm_camera_sector(sd, addr, len, false)) {
++        return;
++    }
+     if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_read: read error on host side\n");
+     }
+@@ -1174,6 +1218,9 @@
+ {
+     trace_sdcard_write_block(addr, len);
+     addr += sd_part_offset(sd);
++    if (vm_camera_sector(sd, addr, len, true)) {
++        return;
++    }
+     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
+         fprintf(stderr, "sd_blk_write: write error on host side\n");
+     }

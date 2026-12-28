@@ -1,0 +1,6 @@
+# Synthetic device poll sequence. The Adam CPU and accelerator do not run.
+# boot   reads   status
+1 1 0xffffffff
+1 - 0
+2 1 2
+2 - 3

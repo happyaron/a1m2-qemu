@@ -1,0 +1,139 @@
+--- a/hw/arm/sony-a6700-cp.c
++++ b/hw/arm/sony-a6700-cp.c
+@@ -1082,7 +1082,7 @@
+  *   0x0..0x033FFFFF at +0, 0x0FE00000.. at 0xD7E00000, 0x10000000 + bank*0x04000000 at
+  *   0xD8000000 with the bank register Adam 0x01010800 (0, 0x101, 0x202, 0x303). Writes only while
+  *   the controller's write opcode (+0x08 bits 7:0, CSPI_SetConfig case 0xD [O 0x16047E]) is 0x12.
+- *   Write regions: loader 0x0FEC0000 (0x1AB68 B, rounded to 16 [A]), app 0x0FE10000 (0x73BBC B,
++ *   Write regions: loader 0x0FEC0000 (0x1AB68 B, rounded to 16 [A]), app 0x0FE10000 (0x839A0 B,
+  *   rounded to 16 [A]), parameter blocks 0x0FE0A300..0x0FE0A6FF and trace block
+  *   0x0FE02080..0x0FE0217F (sizes undecoded: [A] bounds), NB 0x17800000 (0x2800000 B), the
+  *   register page 0x0101B000..0x0101B07F and the bank register. Reads: 0x0101B000..0x0101B007.
+@@ -1122,6 +1122,7 @@
+ #define CP_ADAM_LOADER     0x0FEC0000u
+ #define CP_ADAM_APP        0x0FE10000u
+ #define CP_ADAM_WOP        0x12u      /* 4-byte page program, direct-window write opcode [O] */
++#define CP_ADAM_LOAD_REQ   0x16DFE000u
+ #define CP_ADAM_MAX_STATUS 32
+ #define CP_ADAM_NREGION    6
+ 
+@@ -1134,7 +1135,7 @@
+     uint32_t base, len;
+ } cp_adam_regions[CP_ADAM_NREGION] = {
+     { "loader", CP_ADAM_LOADER, 0x1AB70 },     /* 0x1AB68 [O] rounded to 16 [A] */
+-    { "app", CP_ADAM_APP, 0x73BC0 },           /* 0x73BBC [O] rounded to 16 [A] */
++    { "app", CP_ADAM_APP, 0x839A0 },           /* ILCE-1M2 4.00 adam_app.bin + 0x0c */
+     { "param", 0x0FE0A300, 0x400 },            /* 0x0FE0A300 / 0x0FE0A500 [O], size [A] */
+     { "trace", 0x0FE02080, 0x100 },            /* 0x0FE02080, time base 0x0FE02088 [O], size [A] */
+     { "nb", CP_ADAM_NB_BASE, CP_ADAM_NB_SIZE },
+@@ -1150,6 +1151,8 @@
+     uint32_t sec_ok;        /* bit i: security word i written with the expected value */
+     uint32_t polls;         /* status reads in the current boot */
+     uint32_t last_status;
++    uint8_t load_request[0x280];
++    size_t load_received;
+     uint32_t crc;           /* running CRC-32 state (pre-inversion) */
+     uint32_t crc_armed;
+     uint32_t p84;           /* last P8.4 level */
+@@ -1410,6 +1413,14 @@
+     if (!cp_adam_xlate(off, &adam)) {
+         return cp_adam_refuse("window hole", cpaddr, 0, val, true);
+     }
++    /* ILCE-1M2 GetRegStatus02 (0x152c7c) reads eight bytes by PL330.
++     * OctalSPI_Adam_dma_read builds two descriptors (0x161c62..82)
++     * and sets 0x93/0x6c (0x161cae). The first is a length prefix
++     * for the read, not a write to the boot request register. */
++    if (wop == 0x93 && adam == CP_ADAM_REG_BASE && size == 4 && val == 8 &&
++        ((cp_ospi_words[0xE0 / 4] >> 16) & 0xFF) == 0x6c) {
++        return MEMTX_OK;
++    }
+     if (wop != CP_ADAM_WOP) {
+         return cp_adam_refuse("write while write opcode != 0x12", cpaddr, adam, val, true);
+     }
+@@ -1434,6 +1445,63 @@
+                 cp_adam_pc());
+         return MEMTX_OK;
+     }
++    /* The matching 16-byte command block is sent at 0x155b8e.
++     * Store it in the modeled FE memory. Do not signal completion. */
++    if (cp_adam.boots == 2 && adam >= CP_ADAM_FE_BASE &&
++        adam - CP_ADAM_FE_BASE <= 16 - size) {
++        uint32_t off_cmd = adam - CP_ADAM_FE_BASE;
++        stn_le_p(cp_adam_fe + off_cmd, size, val);
++        if (cp_adam.crc_armed) {
++            cp_adam_crc_bytes(val, size);
++        }
++        if (off_cmd + size == 16) {
++            fprintf(stderr, "adam-stub: command %08x %08x %08x %08x\n",
++                    ldl_le_p(cp_adam_fe), ldl_le_p(cp_adam_fe + 4),
++                    ldl_le_p(cp_adam_fe + 8), ldl_le_p(cp_adam_fe + 12));
++        }
++        return MEMTX_OK;
++    }
++    /* The 4.00 CP queues a 640-byte NB load request (0x689de2) and
++     * expects a separate 16-byte reply (0x689e9e). Capture the request
++     * only. Leave results and device completion to a future Adam model. */
++    if (cp_adam.boots == 2 && adam >= CP_ADAM_LOAD_REQ &&
++        adam - CP_ADAM_LOAD_REQ <= sizeof(cp_adam.load_request) - size) {
++        uint8_t *req = cp_adam.load_request;
++        uint32_t off_req = adam - CP_ADAM_LOAD_REQ;
++        if (off_req != cp_adam.load_received) {
++            return cp_adam_refuse("nonsequential NB request", cpaddr, adam, val, true);
++        }
++        stn_le_p(req + off_req, size, val);
++        if (cp_adam.crc_armed) {
++            cp_adam_crc_bytes(val, size);
++        }
++        cp_adam.load_received += size;
++        if (cp_adam.load_received == sizeof(cp_adam.load_request)) {
++            uint32_t count = ldl_le_p(req + 8);
++            g_autofree gchar *sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
++                                                               req, cp_adam.load_received);
++            fprintf(stderr, "adam-stub: load request bytes=%zu reply=0x%08x records=%u "
++                    "operation=%u sha256=%s\n",
++                    cp_adam.load_received, ldl_le_p(req + 4), count,
++                    ldl_le_p(req), sha);
++            for (unsigned i = 0; i < MIN(count, 30u); i++) {
++                uint8_t *rec = req + 12 + i * 20;
++                uint32_t addr = ldl_le_p(rec + 4), len = ldl_le_p(rec + 8);
++                uint32_t offset = addr - CP_ADAM_NB_BASE;
++                g_autofree gchar *digest = NULL;
++
++                if (offset < CP_ADAM_NB_SIZE && len <= CP_ADAM_NB_SIZE - offset) {
++                    digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
++                                                         cp_adam_nb + offset, len);
++                }
++                fprintf(stderr, "adam-stub: NB record %u %08x %08x %08x %08x %08x sha256=%s\n",
++                        i, ldl_le_p(rec), addr, len, ldl_le_p(rec + 12), ldl_le_p(rec + 16),
++                        digest ? digest : "outside");
++            }
++            cp_adam.load_received = 0;
++        }
++        return MEMTX_OK;
++    }
+     r = cp_adam_region(adam, size);
+     if (r < 0) {
+         return cp_adam_refuse("write address", cpaddr, adam, val, true);
+@@ -1496,6 +1564,9 @@
+         cp_adam.status_logged++;
+         fprintf(stderr, "adam-stub: status[%u,%u] = 0x%08x [A script %s] pc=0x%08x\n",
+                 cp_adam.boots, cp_adam.polls, v, cp_adam_status_path, cp_adam_pc());
++    }
++    if (cp_adam.boots == 2 && cp_adam.region_hi[4]) {
++        cp_adam_log_regions("application status poll");
+     }
+     cp_adam.last_status = v;
+     cp_adam.polls++;
+--- a/hw/arm/sony-a6700.c
++++ b/hw/arm/sony-a6700.c
+@@ -6655,7 +6655,9 @@
+  * the machine is paused at a lockstep boundary; the virtual-clock timer is
+  * kept only as a second wake-up.
+  */
+-#define A6700_LINK_TXQ_BOUND       (8 * 1024 * 1024)
++/* A single ILCE-1M2 dictionary transfer is 40,047,760 bytes plus
++ * framing. Keep the heap queue bounded across a lockstep barrier. */
++#define A6700_LINK_TXQ_BOUND       (48 * 1024 * 1024)
+ #define A6700_LINK_TX_RETRY_NS     1000000ULL  /* 1 ms, QEMU_CLOCK_VIRTUAL */
+ 
+ typedef struct A6700LinkOps {

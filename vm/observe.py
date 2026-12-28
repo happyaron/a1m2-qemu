@@ -1,0 +1,686 @@
+#!/usr/bin/env python3
+"""Build passive QEMU probes pinned to the ILCE-1M2 4.00 CPU images."""
+import argparse
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+from struct import pack, unpack_from
+import subprocess
+import sys
+import tempfile
+
+if __package__:
+    from .adam_params import TRANSFER_SHA256
+    from .idt import DIGEST as IDT_DIGEST
+    from .prepare import ROOT, EMU, DEV
+else:
+    from adam_params import TRANSFER_SHA256
+    from idt import DIGEST as IDT_DIGEST
+    from prepare import ROOT, EMU, DEV
+
+LIB = DEV / "nflasha15_unpacked/lib"
+QEMU = EMU / "third_party/qemu-11.1.4"
+PLUGIN = EMU / "inputs/1m2-observe.so"
+# AP ELF offsets in the first, zero-based executable LOAD segment. CP addresses
+# are Thumb PCs, with bit zero clear. Optional fields denote a register and the
+# number of little-endian words in the message at that register.
+DICTIONARY = {
+    "dic_init": (0x83d4,), "dic_init_command": (0x7a64,),
+    "dic_send": (0x7b24, 1, 1), "dic_send_return": (0x7b28,),
+    "dic_default_reply": (0x6e58, 0, 14), "dic_list": (0x7358,),
+    "dic_resource": (0x73e4,), "dic_state": (0x6d6c,),
+}
+APP = {
+    "ui_open_screen": (0x1d206b8,),
+    "ee_ready": (0x31de4d8,), "ee_ready_callback": (0x31de594,),
+    "ee_ready_still": (0x3153c88,),
+    "ee_still": (0x3069098,), "ee_movie": (0x306b708,),
+    "ee_still_params": (0x306af54,), "ee_movie_params": (0x306d228,),
+    "ee_params_send": (0x31e310c,), "ee_sequence": (0x312c7b8,),
+    "ee_cmd_3003": (0x31f29f0,), "ee_reply_3003": (0x31f29f4,),
+    "ee_cmd_3000": (0x31f2b70,), "ee_reply_3000": (0x31f2b74,),
+    "ee_packet": (0x31f2a78, 1, 6), "ee_send_result": (0x31e113c,),
+    "ee_future": (0x31e11d4,), "ee_future_result": (0x31e11d8,),
+    "ee_completion": (0x31dc618,), "ee_lookup": (0x31dc668,),
+    "target_ui": (0x2306a40,), "target_ctor": (0x2e364bc,),
+    "target_setting": (0x3105680,), "detection_setting": (0x3105580,),
+    "target_convert": (0x31cf2dc,), "detection_config": (0x31f1184,),
+    "detection_bulk": (0x31e2988,),
+    "target_request": (0x31f1264, 0, 2), "target_send": (0x31f12d4, 1, 3),
+    "detection_send": (0x31f1180, 1, 5), "bird_settings": (0x31c56f0,),
+}
+CP = {
+    "reset_release": (0x152f6a,), "error_pin": (0x152f74,), "ready_pin": (0x152f8a,),
+    "boot_error": (0x152fb4,), "ready_timeout": (0x152fd2,), "driver_state": (0x15313e,),
+    "cp_start": (0x108000,), "seq_wait": (0x15e286,), "seq_command": (0x15e2aa,),
+    "seq_case": (0x15e2e4,), "seq_wait_for_load": (0x15e420,),
+    "seq_load_done": (0x15e444,), "seq_reply": (0x15e52e, 1, 14),
+    "seq_reply_return": (0x15e532,), "seq_layout": (0x15e914,),
+    "driver_boot": (0x1530bc,), "driver_precheck": (0x153148,),
+    "driver_config": (0x153192,), "driver_stage1": (0x1531b0,),
+    "driver_stage2": (0x1531c2,), "driver_stage3": (0x1531d8,),
+    "driver_stage4": (0x15320c,), "driver_stage5": (0x153220,),
+    "driver_stage6": (0x153250,), "driver_allocate": (0x153260,),
+    "adam_app_request": (0x153274, 1, 6), "adam_app_return": (0x153278,),
+    "adam_app_check": (0x153286,), "archive_request": (0x1532ec, 1, 10),
+    "archive_return": (0x1532f0,), "nb_load_boot": (0x6876a2,),
+    "read_status": (0x152c96, 1, 3), "loader_status": (0x1533d8,),
+    "app_status": (0x153714,), "app_online": (0x153752,),
+    "archive_wait": (0x15361c,), "archive_check": (0x153620,),
+    "archive_parse": (0x153654,), "archive_parse_return": (0x153658,),
+    "archive_transfer": (0x1536d4,), "archive_transfer_return": (0x1536d8,),
+    "nb_submit": (0x687756,), "nb_submit_return": (0x68775a,),
+    "nb_build": (0x156dd8,), "nb_record": (0x689f8a,),
+    "nb_request_ready": (0x689e0e,), "nb_prepare_reply": (0x689e7c,),
+    "adam_gpio_init": (0x68961c,), "adam_gpio_event": (0x155254, 1, 1),
+    "adam_strobe": (0x1552ce,), "adam_gpio_other": (0x1552a6,),
+    "ospi_cmd": (0x15557c,), "ospi_done": (0x1553e4,),
+    "ospi_ack": (0x1554d2,), "ospi_read_wait": (0x1557e4,),
+    "adam_gpio_callback": (0x1549dc,), "adam_gpio_irq": (0x687bf2,),
+    "nb_finish": (0x15762c,), "nb_result": (0x157672, 5, 4),
+    "nb_register": (0x1576a8,), "nb_translated": (0x1576de,), "nb_ack_decoded": (0x1554d6,),
+    "driver_ok": (0x1539e0,), "driver_error": (0x1539c6,),
+    "power_down": (0x15cd90,), "power_down_result": (0x68ae62,),
+    "power_down_error": (0x15bc14,), "wake_check": (0x15c918,), "wake_driver": (0x153c64,),
+    "power_down_latch": (0x15e4a6,), "wake_submit": (0x15c964,), "wake_dispatch": (0x154700,),
+    "wake_irq": (0x153df8,), "wake_release": (0x688794,), "driver_timeout": (0x153e4a,),
+    "driver_salvage": (0x154822,),
+    "driver_failed": (0x153832,), "driver_reply": (0x1539bc, 0, 14),
+    "af_on_irq": (0xb76dec,), "af_on_level": (0xb76e08,),
+    "shutter_half_irq": (0xb76ca0,), "shutter_half_level": (0xb76cbc,),
+    "keypoint_init": (0x889774,), "bed_select": (0x889788,),
+    "bed_map1": (0x803a92,), "bed_map2": (0x803a9e,), "bed_submit": (0x80f4f6,),
+    "xed_reader": (0x2f6ee4,), "xed_selector": (0x89d99a,), "xed_reject": (0x89d5d2,),
+    "iif_config": (0x7ddd0c,), "iif_enable": (0x26f8e0,), "iif_irq": (0x7dbee4,),
+    "iif_ack": (0x7dbf00,), "iif_owner": (0x7dde16,), "iif_notify": (0x7dded8,),
+    "iif_owner_end": (0x7ddf04,), "iif_end_notify": (0x7ddf34,),
+    "sgc_register": (0x2701bc,), "sgc_start": (0x7ddf8e,),
+    "sgc_geometry": (0x2702f8,), "sgc_arm": (0x270374,),
+    "cam0_irq": (0x26fe18,), "cam1_irq": (0x26fe58,), "clv_irq": (0x26fe98,),
+    "cam_layer_irq": (0x7dbf10,),
+    "cam_start_register": (0x7d8f62, 1, 5), "cam_end_register": (0x7d923c, 1, 5),
+    "cam_start_enable": (0x26fb08,), "cam_end_enable": (0x26fc1e,),
+    "cam_start_flags": (0x7d9118,), "cam_end_flags": (0x7d93e2,),
+    "cam_start_notify": (0x7d9228,), "cam_end_notify": (0x7d94f2,),
+    "cam_v_irq": (0x7fe7fc,), "cam_v_compare_irq": (0x7fe864,),
+    "cam_event_callback": (0x7fe66e,),
+    "cam_event_target": (0x688ed8,), "cam_vertical": (0x5240ac,),
+    "dummy_period": (0xc37f80,), "dummy_cam_out": (0x52487c,), "dummy_signal": (0x524998,),
+    "cam_out": (0x5249e4,), "cam_out_stamp": (0x524a1a,),
+    "vd_cam_wait": (0x52964c,), "vd_cam_result": (0x529650,),
+    "hs_cam_wait": (0x52c30a,), "hs_cam_result": (0x52c30e,),
+    "ee_receive": (0x4fd68e,), "ee_decode": (0x4fd6f2, 0, 6),
+    "ee_start": (0x4ffe4c,), "ee_change": (0x4ffe6e,),
+    "ee_forward": (0x5000a6, 2, 8), "ee_forward_result": (0x4ffd72,),
+    "capcon_wait": (0x5005a8,), "capcon_dispatch": (0x5005d4, 1, 8),
+    "capcon_handler": (0x4fdaaa, 1, 7),
+    "ee_stage": (0x4fc5d0,), "ee_dispatch": (0x4fc604,),
+    "ee_stage_done": (0xbb4148,), "ee_complete": (0x4ff688,),
+    "ec_prepare": (0x9348d4,), "ec_latch": (0x934e28,),
+    "ec_vd1": (0x9349dc,), "ec_vd2": (0x934ab0,), "ec_post": (0x934b96,),
+    "ec_hs": (0x934bf4,), "ec_drive": (0x3391f0,),
+    "ec_work_queue": (0x934816,), "ec_worker": (0x93483e,), "ec_compute": (0x93493a,),
+    "ec_ready_store": (0x358ff8,), "ec_copy": (0x90fcd0,),
+    "ec_seq": (0x901432,), "ec_seq_changed": (0x90147e,), "ec_seq_check": (0x90166e,),
+    "idt_address": (0x32a0ea,), "idt_version": (0x32a202, 0, 1),
+    "idt_init": (0x32a0fc,), "resource_get": (0x504f34, 0, 4),
+    "idt_get": (0x505864,), "idt_top": (0x505b24,), "idt_activate": (0x505d54,),
+    "idt_start": (0x505d7e,), "resource_commit": (0x5055fc, 5, 1),
+    "cam_107_check": (0x50a10e,), "cam_107_resource": (0x50a11e,),
+    "cam_hold": (0x50a358,), "cam_publish": (0x5284ea,),
+    "front_request_irq": (0x798128,), "front_request": (0x79951a,),
+    "front_pin": (0x79953c,), "front_async": (0x7997e2,),
+    "front_record": (0x7999c6, 1, 2),
+    "front_lens_power": (0x799a0c,), "lens_power_rx": (0x454940, 0, 1),
+    "lens_power_ready": (0x45499c,), "lens_power_wait": (0x457692,),
+    "lens_detach": (0x45593c,), "lens_ready": (0x44c39a,),
+    "ec_ready_check": (0x3784bc,), "ec_publish": (0x378dd2,),
+    "vd_flag": (0x5296ac,), "vd_step": (0x51e7d8,),
+    "vd_work": (0x509f88,), "vd_mode": (0x50a04a,), "vd_sequence": (0x52980a,),
+    "hs_drive": (0x509d50,), "hs_first": (0x509d9a,), "hs_second": (0x509dec,),
+    "fdt_update": (0x532d24,), "fdt_gate": (0x532d72,), "fdt_clear": (0x532f44,),
+    "fdt_geom": (0x533064,), "fdt_mode": (0x53307c,),
+    "seq_face_setup": (0x51e974,), "seq_face_enabled": (0x51e9a2,),
+    "seq_face_res1": (0x51ea24,), "seq_face_res2": (0x51ea50,),
+    "seq_face_work": (0x51ed0c,),
+    "start_cam": (0x5309dc,), "start_l0": (0x532620,),
+    "vd_pre_task": (0x524a60,), "vd_pre_wait": (0x524a9a,), "vd_pre_result": (0x524a9e,),
+    "cam_core_start": (0x7c9ce2,), "sa_status": (0x801b4a,),
+    "cam_core_init": (0x26c47e,), "cam_core_init_done": (0x26c4a4,),
+    "face_common": (0x51c2e4,), "face_stop_flag": (0x51c2f8,),
+    "face_requirements": (0x51c308,),
+    "prc_mode": (0x51c43c,), "prc_start": (0x51fa64,), "prc_return": (0x51fae4,),
+    "prc_submit": (0x282794,), "prc_trigger": (0x803244,), "prc_irq": (0x282864,),
+    "prc_irq_status": (0x28287a,), "prc_wait_task": (0x51f954,),
+    "prc_callback": (0xbc0ed8,), "prc_wait": (0x51f9c4,), "prc_value": (0x51f9ca,),
+    "face_sequence": (0x51eb64,), "face_enabled": (0x51eb7c,), "face_sync": (0x51ec4c,),
+    "frame_sync": (0xbc453c,), "frame_from_ddm": (0x4f5512,),
+    "frame_input": (0x15e1a4, 0, 26), "frame_inhibit": (0x15e1e0,),
+    "frame_gate": (0x15e1d6,), "frame_released": (0x15e204,),
+    "frame_enqueue": (0x15ddac,), "frame_enqueue_return": (0x15e1f8,),
+    "mode_decision": (0x15c0f0,), "process_request": (0x23f4e4,),
+    "exec_request": (0x2a5ca0,), "auto_dispatch": (0x2c9a68,),
+    "xhd_backend": (0x2cb454,), "graph_field": (0x2f84ea,),
+    "eye_descriptors": (0x2f6190,), "eye_init": (0x2f6e14,),
+    "eye_allocate": (0x2f60ac,), "eye_regions": (0x2f6e70,),
+    "body_descriptors": (0x2f74ec,), "body_init": (0x2f8090,),
+    "seq_callback": (0x15b608,), "load_detection": (0x2a4148,),
+    "result_callback": (0x84088e,),
+}
+IMAGES = [
+    (LIB / "libAiDictionary.so", "01e372b36c3be210ea2f0d57a374c81c95a593f00dcc65d8625d7a9917485a99", 0, DICTIONARY),
+    (LIB / "appFw.so", "d04cc70b41382a147ef5c67d7e86ba706d66526aee17619767b07cbb416b77ca", 0, APP),
+    (DEV / "nflasha8_unpacked/cpapp-b.bin", "96b41427958c1b412b3e15c5bd9b51e34657ae1e1246344438b8368031ca4859", 0x108000, CP),
+]
+
+
+def build():
+    os.umask(0o077)
+    points = []
+    for path, expected, base, events in IMAGES:
+        data = path.read_bytes()
+        if sha256(data).hexdigest() != expected:
+            raise ValueError(f"Wrong firmware revision for {path.name}")
+        side = "cp" if base else "ap"
+        for label, (address, *payload) in events.items():
+            reg, length = payload or (0, 0)
+            code = data[address-base:address-base+24]
+            if len(code) != 24:
+                raise ValueError(label)
+            values = ",".join(map(str, code))
+            points.append(f'{{"{side}","{label}",{address},{{{values}}},{reg},{length},0}},')
+    PLUGIN.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(dir=PLUGIN.parent) as work:
+        stage = Path(work)
+        (stage / "observe-points.h").write_text("\n".join(points))
+        flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "glib-2.0"], text=True)
+        subprocess.run(["gcc", "-O2", "-Wall", "-Werror", "-shared", "-fPIC",
+                        "-I", QEMU / "include/plugins", "-I", stage, ROOT / "vm/observe.c",
+                        *flags.split(), "-o", stage / PLUGIN.name], check=True)
+        (stage / PLUGIN.name).replace(PLUGIN)
+    print(f"Built {len(points)} execution probes in {PLUGIN}")
+
+
+def decode(event, registers, words):
+    if event in ("adam_app_request", "archive_request") and words:
+        return b"".join(w.to_bytes(4, "little") for w in words).split(b"\0", 1)[0].decode("ascii")
+    if event == "dic_send" and words:
+        return {"queue": hex(registers[0]), "command": words[0]}
+    if event in ("seq_reply", "dic_default_reply") and len(words) >= 2:
+        status, count = words[:2]
+        return {"status": status, "count": count, "ids_observed": words[2:2+count]}
+    if event in ("driver_reply", "adam_gpio_event") and words:
+        return words[0]
+    if event == "nb_result" and words:
+        return words
+    if event == "dic_state":
+        return registers[1]
+    if event == "adam_gpio_other":
+        return registers[:2]
+    if event == "cam_event_callback":
+        return hex(registers[2])
+    if event == "frame_input" and len(words) == 26:
+        return {"planes": [hex(words[i] | words[i+1] << 32) for i in range(0, 20, 4)],
+                "buffer_handle": hex(words[21]), "frame_id": words[22] & 0xffff,
+                "selector": words[24]}
+    if event == "frame_inhibit":
+        return registers[1]
+    if event in ("target_send", "detection_send") and len(words) >= 3:
+        return {"queue": hex(registers[0]), "command": hex(words[0] >> 16),
+                "value": words[2] & 255}
+    if event in ("ee_packet", "ee_decode") and len(words) == 6:
+        return {"command": hex(words[0] >> 16), "token": hex(words[1]),
+                "words": [hex(w) for w in words[2:]]}
+    if event == "capcon_handler" and words:
+        return {"event": words[0], "handler": hex(registers[2])}
+    if event == "ec_state_write":
+        return {"state": hex(registers[0]), "writer": hex(registers[1])}
+    if event == "idt_address":
+        return hex(registers[0] | registers[1] << 32)
+    if event == "idt_version" and words:
+        return {"address": hex(registers[0]), "header": hex(words[0])}
+    if event == "resource_get" and words:
+        return [hex(w) for w in words if w != 0xfe]
+    if event in ("idt_init", "idt_get", "idt_top", "idt_activate", "idt_start",
+                 "cam_107_resource", "ec_ready_store", "ec_work_queue"):
+        return registers[0]
+    if event == "cam_publish":
+        return hex(registers[1])
+    if event == "front_record" and len(words) == 2:
+        return {"type": words[0] & 255, "length": (words[0] >> 8) & 255,
+                "status": words[1] >> 24}
+    if event == "lens_power_rx" and words:
+        return words[0] >> 24
+    if event in ("lens_ready", "front_lens_power", "ec_publish", "front_pin"):
+        return registers[0]
+    if event == "ec_ready_check":
+        return registers[1]
+    if event in ("ee_stage", "ee_stage_done", "ec_latch"):
+        return hex(registers[0])
+    if event in ("ee_forward", "capcon_dispatch") and words:
+        return [hex(w) for w in words]
+    if event in ("hs_first", "hs_second", "vd_work"):
+        return hex(registers[3])
+    if event in ("cam_start_notify", "cam_end_notify", "iif_notify", "iif_end_notify"):
+        return hex(registers[1])
+    if event == "sgc_geometry":
+        return hex(registers[2])
+    if event == "cam_event_target":
+        return hex(registers[2])
+    if event in ("cam_start_enable", "cam_end_enable", "iif_enable", "iif_config"):
+        return {"base": hex(registers[0]), "mask": hex(registers[1])}
+    if event in ("dummy_period", "sgc_arm", "hs_cam_result", "vd_cam_result",
+                 "vd_sequence", "ee_send_result", "ee_forward_result", "fdt_mode",
+                 "cam_start_flags", "cam_end_flags", "cam_start_register",
+                 "cam_end_register", "cam_layer_irq", "target_convert", "vd_pre_result"):
+        return hex(registers[0])
+    if event in ("driver_state", "adam_app_return", "adam_app_check", "archive_return",
+                 "seq_command", "dic_send_return", "seq_reply_return", "archive_check",
+                 "archive_parse_return", "archive_transfer_return", "nb_submit_return",
+                 "nb_translated", "nb_ack_decoded", "ospi_ack", "adam_gpio_callback",
+                 "prc_mode", "prc_return", "prc_callback", "prc_wait", "prc_value",
+                 "prc_irq_status", "af_on_level", "shutter_half_level",
+                 "face_stop_flag", "face_requirements", "face_enabled",
+                 "frame_gate", "frame_enqueue_return", "power_down_result"):
+        return registers[0]
+    if event in ("loader_status", "keypoint_init"):
+        return registers[1]
+    if event == "app_status":
+        return registers[2]
+
+
+def clock_samples(rows):
+    """Pair only contiguous CamV, wait, output, flag and return probes.
+
+    At high counts the plugin logs only powers of two. Never join across
+    those gaps or infer a duration from time on the host.
+    """
+    frames = []
+    current = None
+    for event, n, r0, r1 in rows:
+        if event == "cam_vertical":
+            current = {"v": n, "latch": r0}
+        elif current is not None:
+            if event == "vd_cam_wait":
+                current.update(wait=n, group=r0, mask=r1)
+            elif event == "dummy_cam_out" and "wait" in current:
+                current.update(output=n, delta=(r0 - current["latch"]) & 0xffffffff)
+            elif event == "dummy_signal" and n == current.get("output"):
+                current.update(signal_group=r0, signal=r1)
+            elif event == "vd_cam_result":
+                if n == current.get("wait"):
+                    current.update(status=r0 if r0 < 1 << 31 else r0 - (1 << 32))
+                    frames.append(current)
+                current = None
+    return frames
+
+
+def events(path):
+    counts, samples, totals, order = {}, {}, {}, []
+    ec_writers = {}
+    handshake = []
+    clock = []
+    for line in path.read_text().splitlines():
+        if line.startswith("# probe "):
+            counts[line.split()[2]] = 0
+        if line.startswith("# total "):
+            _, _, event, number = line.split()
+            totals[event] = int(number)
+        if line.startswith("#"):
+            continue
+        _, _, event, number, _, *raw = line.split()
+        if number == "1":
+            order.append(event)
+        if event in ("adam_strobe", "adam_gpio_irq", "power_down", "power_down_result",
+                     "power_down_error", "driver_timeout", "driver_salvage") and int(number) <= 2:
+            handshake.append(event)
+        counts[event] = max(counts.get(event, 0), int(number))
+        values = [int(value, 16) for value in raw]
+        if event.startswith("ec_") and event.endswith("_write") and event != "ec_state_write":
+            value, pc, lr, size = values
+            writer = ec_writers.setdefault(event, {}).setdefault(
+                hex(pc), {"values": [], "last_lr": None, "widths": []})
+            if value not in writer["values"]:
+                writer["values"].append(value)
+            if size not in writer["widths"]:
+                writer["widths"].append(size)
+            writer["last_lr"] = hex(lr)
+            continue
+        if event in ("cam_vertical", "vd_cam_wait", "dummy_cam_out", "dummy_signal",
+                     "vd_cam_result") and int(number) <= 64:
+            clock.append((event, int(number), *values[:2]))
+        sample = decode(event, values[:4], values[4:])
+        if sample is not None:
+            samples.setdefault(event, []).append(sample)
+    result = {"final_counts": bool(totals), "hits": counts | totals, "samples": samples,
+              "first_hits": order}
+    if handshake:
+        result["handshake"] = handshake
+    if clock:
+        result["clock"] = clock_samples(clock)
+    if ec_writers:
+        result["ec_writers"] = ec_writers
+    return result
+
+
+def report(directory, run):
+    result = {side: events(directory / f"{side}.log") for side in ("ap", "cp")}
+    result["firmware"] = {path.name: digest for path, digest, _, _ in IMAGES}
+    if run:
+        cmd = (run / "cp/cmd.txt").read_text()
+        inputs = Path(re.search(r"cp-image=([^,]+)", cmd)[1]).parents[1]
+        manifest = json.loads((inputs / "inputs.json").read_text())
+        snapshot = directory / "inputs.json"
+        if snapshot.exists() and json.loads(snapshot.read_text()) != manifest:
+            raise ValueError("Trace and paired session have different inputs")
+        result["input"] = {k: manifest[k] for k in ("nab", "slot7")}
+        result["input"]["custom"] = manifest.get("custom", manifest["slot7"]["kind"] != "stock")
+        result["scripted_adam"] = "adam-stub-status=" in cmd
+        log = (run / "cp/qemu.out").read_text(errors="replace")
+        if "cp-frame-events=" in cmd:
+            result["frame_events"] = {
+                "initial_mask": int(re.search(r"cp-frame-events=(\d+)", cmd)[1]),
+                "timing": [{"phase_clocks": int(phase), "delay_ns": int(delay),
+                            "period_ns": int(period)}
+                           for phase, delay, period in re.findall(
+                               r"^cp-frame-events: phase (\d+) clocks, delay (\d+) ns, period (\d+) ns",
+                               log, re.M)]}
+        if "cp-front-lens-off=on" in cmd:
+            result["front_lens_off"] = True
+            result["front_events"] = re.findall(r"^cp-front-lens: (.+)$", log, re.M)
+        idt = re.search(r";0x9139000=([^,;]+)", cmd)
+        if idt:
+            result["idt_sha256"] = sha256(Path(idt[1]).read_bytes()).hexdigest()
+        result["transfers"] = [
+            {"region": region, "bytes": int(size, 16), "sha256": digest}
+            for region, size, digest in re.findall(
+                r"adam-stub: region (app|nb|param) .*?len=(0x\w+) .*?sha256=([a-f0-9]{64})", log)
+        ]
+        result["device_refusals"] = re.findall(r"adam-stub: REFUSE (.*?) pc=", log)
+        result["completion"] = re.findall(r"^adam-stub: completion (.+)$", log, re.M)
+        result["archive_matched"] = any(
+            t["region"] == "nb" and t["sha256"] == manifest["nab"] for t in result["transfers"])
+        result["requests"] = load_requests(log)
+        result["commands"] = [[int(word, 16) for word in line.split()]
+                              for line in re.findall(r"adam-stub: command ([0-9a-f ]+)", log)]
+    return result
+
+
+def load_requests(log):
+    requests = []
+    for line in log.splitlines():
+        if line.startswith("adam-stub: load request "):
+            fields = dict(item.split("=") for item in line.split()[3:])
+            requests.append({"bytes": int(fields["bytes"]), "reply": fields["reply"],
+                             "operation": int(fields["operation"]), "sha256": fields["sha256"],
+                             "count": int(fields["records"]), "graphs": []})
+        elif line.startswith("adam-stub: NB record "):
+            index, slot, address, size, flags, extra, digest = line.split()[3:]
+            graphs = requests[-1]["graphs"]
+            if int(index) != len(graphs):
+                raise ValueError("Missing or reordered Adam load records")
+            graphs.append({"id": int(slot, 16), "address": int(address, 16),
+                           "size": int(size, 16), "sha256": digest.removeprefix("sha256="),
+                           "flags": int(flags, 16), "extra": int(extra, 16)})
+    return requests
+
+
+def require_load(trace):
+    """Require the paired boot handshake, including the CP and application responses."""
+    if not trace.get("archive_matched") or trace["device_refusals"]:
+        raise ValueError("Missing archive transfer or refused Adam transaction")
+    if trace["commands"][:1] != [[5, 0x16dfe000, 0x280, 0]] or not trace["requests"]:
+        raise ValueError("Missing Adam boot command or request")
+    request = trace["requests"][0]
+    if (request["count"] != 17 or len(request["graphs"]) != 17 or
+            any(g["sha256"] == "outside" for g in request["graphs"])):
+        raise ValueError("Expected all 17 transferred Adam network records")
+    if trace["completion"][:5] != [
+        "armed", "P0.6 matched", "P17.0 high ack=1 result=0 detail=0",
+        "read 0fe00000 bytes=16", "read 16dfe280 bytes=16",
+    ]:
+        raise ValueError("Missing matched command, notification or full DMA reads")
+    cp, ap = trace["cp"], trace["ap"]
+    steps = ["adam_strobe", "adam_gpio_irq", "ospi_ack", "nb_ack_decoded", "nb_prepare_reply",
+             "nb_result", "nb_register", "nb_translated", "driver_reply", "driver_ok", "seq_reply"]
+    if [hit for hit in cp["first_hits"] if hit in steps] != steps:
+        raise ValueError("Incomplete or out-of-order CP load path")
+    for field, value in (("ospi_ack", 1), ("nb_ack_decoded", 0), ("nb_result", [0, 0, 0, 0]),
+                         ("nb_translated", 0), ("driver_reply", 0)):
+        if cp["samples"].get(field, [])[:1] != [value]:
+            raise ValueError(f"Unexpected CP {field}")
+    reply = [{"status": 0, "count": 10, "ids_observed": list(range(1, 11))}]
+    if (cp["samples"].get("seq_reply", [])[:1] != reply or
+            ap["samples"].get("dic_default_reply", [])[:1] != reply):
+        raise ValueError("Missing matching successful CP and application dictionary replies")
+
+
+def require_power_down(trace):
+    """Check the second P17.0 edge and the CP return after dictionary registration."""
+    require_load(trace)
+    if trace["commands"][1:2] != [[1, 0, 0, 0]] or trace["completion"][5:7] != [
+        "power-down matched", "P17.0 low ack=1",
+    ]:
+        raise ValueError("Missing matched Adam PowerDown completion")
+    if dict(region="param", bytes=0x400, sha256=TRANSFER_SHA256) not in trace["transfers"]:
+        raise ValueError("Missing 4.00 Adam PowerDown parameters")
+    cp = trace["cp"]
+    if cp.get("handshake", [])[:6] != [
+        "adam_strobe", "adam_gpio_irq", "power_down",
+        "adam_strobe", "adam_gpio_irq", "power_down_result",
+    ]:
+        raise ValueError("Incomplete or out-of-order CP PowerDown notification")
+    if (cp["samples"].get("power_down_result", [])[:1] != [0] or
+            cp["hits"].get("power_down_error") != 0):
+        raise ValueError("CP PowerDown failed")
+
+
+def require_af_keys(trace):
+    """Confirm both key presses and releases reached the firmware after registration."""
+    require_power_down(trace)
+    cp = trace["cp"]
+    for name in ("af_on", "shutter_half"):
+        if cp["hits"].get(name + "_irq", 0) < 2 or cp["samples"].get(name + "_level", [])[:2] != [0, 1]:
+            raise ValueError(f"No complete {name} press and release at the CP handler")
+        if cp["first_hits"].index(name + "_irq") < cp["first_hits"].index("power_down_result"):
+            raise ValueError(f"Unexpected {name} interrupt during startup")
+
+
+def require_frame_clock(trace):
+    """Verify image-input IRQ service and native VD_CamOut progress, independent of AF."""
+    cp = trace["cp"]
+    steps = ["iif_config", "iif_enable", "sgc_arm", "iif_irq", "iif_ack",
+             "cam_start_flags", "cam_start_notify", "iif_owner"]
+    if [hit for hit in cp["first_hits"] if hit in steps] != steps:
+        raise ValueError("Missing or out-of-order IIF start interrupt")
+    samples = cp["samples"]
+    if (samples["iif_enable"][0] != {"base": "0xf3480000", "mask": "0x1"} or
+            samples["cam_start_flags"][0] != "0x10000001" or
+            samples["cam_start_notify"][0] != "0x7de465"):
+        raise ValueError("Unexpected IIF source or callback")
+    if not any(f.get("signal_group") == f["group"] == 0x3d and
+               f["mask"] & f["signal"] & 0x40 and 0 < f["delta"] < 33367 and f["status"] == 0
+               for f in cp.get("clock", [])):
+        raise ValueError("No successful VD_CamOut wait paired with a routed output event")
+
+
+def require_mount(trace):
+    """Check both sides of the empty-mount Front exchange in the running CP."""
+    cp = trace["cp"]
+    steps = ["front_request_irq", "front_request", "front_pin", "front_async",
+             "front_record", "front_lens_power", "lens_power_rx", "lens_power_ready"]
+    if [hit for hit in cp["first_hits"] if hit in steps] != steps:
+        raise ValueError("Incomplete Front request or lens power handshake")
+    samples = cp["samples"]
+    if (samples.get("front_pin", [])[:1] != [0] or
+            samples.get("front_record", [])[:1] != [{"type": 3, "length": 4, "status": 2}] or
+            samples.get("front_lens_power", [])[:1] != [0] or
+            samples.get("lens_power_rx", [])[:1] != [0] or
+            1 not in samples.get("lens_ready", [])):
+        raise ValueError("No valid powered-off mount status reaching exposure control")
+
+
+def require_idt(trace):
+    """Verify the CP read the preloaded IDT image and accepted its version."""
+    cp = trace["cp"]
+    steps = ["idt_address", "idt_version", "idt_init"]
+    if (trace.get("idt_sha256") != IDT_DIGEST or
+            [hit for hit in cp["first_hits"] if hit in steps] != steps):
+        raise ValueError("Missing IDT image or CP version check")
+    samples = cp["samples"]
+    if (samples.get("idt_address") != ["0x809139000"] or
+            samples.get("idt_version") != [{"address": "0x9139000", "header": "0xb03b003d"}] or
+            samples.get("idt_init") != [1]):
+        raise ValueError("Wrong IDT mapping, header or version result")
+
+
+def preview_barrier(block, image, base):
+    """Decode the same 13 comparisons as CP 0x4fc69c, for the active mask only."""
+    program, size, index = unpack_from("<III", block, 0xc)
+    command, current, _, target = unpack_from("<4I", block, 0x54)
+    state = {"command": hex(command), "current": current, "target": target}
+    if not block[8]:
+        return state
+    if not (index < size and base <= program <= base + len(image) - 2 * size):
+        raise ValueError("Preview program outside the pinned CP image")
+    mask, = unpack_from("<H", image, program - base + index * 2)
+    if not mask & 0x8000:
+        raise ValueError("Preview transition has not reached a wait mask")
+    requested = unpack_from("<13H", block, 0x18)
+    reported = unpack_from("<13H", block, 0x32)
+    selected = [i for i in range(13) if mask & (1 << i)]
+    state.update(program=hex(program), index=index, mask=hex(mask),
+                 channels=[{"channel": i, "requested": hex(requested[i]),
+                            "reported": hex(reported[i])} for i in selected],
+                 pending=[i for i in selected if requested[i] != reported[i]])
+    return state
+
+
+def opd_sample(read):
+    """Read the two SyncOpdController result tails from pinned CP RAM."""
+    # 0x91d82c builds the pair. 0x8d2502 selects a result by signed index.
+    # The EC memcpy at 0x366b88 copies +0x84c to +0xac1 of its input.
+    table, = unpack_from("<I", read(0x14f69f4, 1))
+    if table != 0x17410d8:
+        return None
+    buffers = unpack_from("<II", read(table, 2))
+    if buffers != (0x1f3c988, 0x1f3d1f0):
+        return None
+    selected, = unpack_from("<b", read(0x14f70f0, 1))
+    results = []
+    for address in buffers:
+        tail = read(address + 0x84c, 7)
+        results.append({"address": hex(address), "metadata": tail[:16].hex(),
+                        "sequence": tail[1], "valid": tail[2],
+                        "status": hex(unpack_from("<I", tail, 16)[0])})
+    return {"index": selected, "buffers": results}
+
+
+def live_preview(run):
+    """Read only fixed RAM locations and the timing mask, without pausing the guest."""
+    sys.path.insert(0, str(EMU / "tools"))
+    from emu_lib import hmp, hmp_clean_lines
+    cmd = (run / "cp/cmd.txt").read_text()
+    _, expected, base, _ = IMAGES[-1]
+    image = Path(re.search(r"cp-image=([^,]+)", cmd)[1]).read_bytes()
+    if sha256(image).hexdigest() != expected:
+        raise ValueError("Preview RAM layout requires the 4.00 CP image")
+    sock = run / "cp/monitor.sock"
+
+    def read(addr, words):
+        lines = hmp_clean_lines(hmp(f"xp /{words}wx 0x{addr:x}", sock))
+        values = [int(v, 16) for line in lines for v in line.split()[1:]]
+        return pack(f"<{words}I", *values)
+
+    mask, = hmp_clean_lines(hmp("qom-get /machine cp-frame-events", sock))
+    block = read(0x1937d58, 25)
+    lens = read(0x18ed744, 16)
+    exposure = read(0x1f1b920, 2)
+    idt, _, version = unpack_from("<III", read(0x1736130, 3))
+    # SyncResMgr resource names come from the table at 0xf328d8.
+    rows = {"OPD_CLV": 0x34, "OPD_CAM": 0x35, "FOPD": 0x36, "SA": 0x37, "TOP": 0x39}
+    # CP 0x901432 selects one of two sequence/permit pairs. Snapshot
+    # 0x1f149f0 + 0xdb1 chooses the pair on each EC calculation.
+    pair = 0x1f18c24 if read(0x1f157a0, 1)[1] else 0x1f18c56
+    sequence = read(pair & ~3, 1)[pair & 3:]
+    latch = read(0x19bbcdc, 1)
+    # The 0x93493a worker's shadow descriptor supplies the capture block
+    # at +0x64. CP 0x32efee normalizes its +0xf4 byte for EC 0x901642.
+    capture, = unpack_from("<I", read(0x1500508, 1))
+    if capture != 0x161d230:
+        raise ValueError("Preview worker capture descriptor is not initialized")
+    return {"frame_events": int(mask), "transition": preview_barrier(block, image, base),
+            "transition_words": [hex(w) for w in unpack_from("<25I", block)],
+            "lens_state": hex(unpack_from("<I", lens)[0]),
+            "lens_substate": hex(unpack_from("<I", lens, 8)[0]),
+            "lens_power_ready": read(0x1a041a0, 1)[3],
+            "lens_power_requested": lens[0x3a], "lens_power_reported": lens[0x3b],
+            "lens_power_retries": unpack_from("<I", read(0x18ed7d8, 1))[0],
+            "idt_init": idt, "idt_header": hex(version),
+            "idt_sync_state": unpack_from("<I", read(0x19500bc, 1))[0],
+            "cam_step_enable": read(0x1616f04, 1)[2],
+            "idt_resources": {k: read(0x1938cb0 + i * 64, 2)[5] for k, i in rows.items()},
+            "opd": opd_sample(read),
+            "cam_report": hex(unpack_from("<H", read(0x1612e00, 1))[0]),
+            "ec_sequence_address": hex(pair),
+            "ec_sequence": sequence[0], "ec_sequence_valid": sequence[1],
+            "ec_previous": read(0x1f153c0, 1)[0],
+            "ec_changed": read(0x1f149f8, 1)[3],
+            "ec_change_latch": latch[0], "ec_wait_count": latch[1],
+            "capture_live": read(0x1616fdc, 1)[0],
+            "capture_shadow_address": hex(capture + 0xf4),
+            "capture_shadow": read(capture + 0xf4, 1)[0],
+            "ec_override": read(0x1f1aa1c, 1)[2],
+            "ec_snapshot_ready": read(0x1f152ec, 1)[0],
+            "ec_ready": read(0x1f1c21c, 1)[0],
+            "ec_internal": hex(unpack_from("<H", exposure)[0]),
+            "ec_mount_ready": read(0x1f1cb04, 1)[2],
+            "ec_request": hex(unpack_from("<H", read(0x1610ddc, 1), 2)[0]),
+            "ec_latch": hex(unpack_from("<H", read(0x1f20c94, 1), 2)[0]),
+            "ec_report": hex(unpack_from("<H", read(0x1613d98, 1))[0]),
+            "ec_hs_count": unpack_from("<H", read(0x1f2063c, 1), 2)[0],
+            "fdt_mode": read(0x19500b8, 1)[0]}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    actions.add_parser("build")
+    preview = actions.add_parser("preview", help="Sample the live CP preview transition over local HMP")
+    preview.add_argument("run", type=Path)
+    read = actions.add_parser("report")
+    read.add_argument("trace", type=Path)
+    read.add_argument("--run", type=Path, help="Matching paired VM run directory")
+    read.add_argument("--require-load", action="store_true", help="Fail unless the paired load succeeded")
+    read.add_argument("--require-power-down", action="store_true",
+                      help="Require successful dictionary registration and CP PowerDown")
+    read.add_argument("--require-af-keys", action="store_true",
+                      help="Also require CP AF-ON and half-press interrupts with both levels")
+    read.add_argument("--require-frame-clock", action="store_true",
+                      help="Require IIF interrupt service and a released VD_CamOut wait")
+    read.add_argument("--require-mount", action="store_true",
+                      help="Require Front async status and native empty-mount readiness")
+    read.add_argument("--require-idt", action="store_true",
+                      help="Require the 4.00 IDT preload and native version check")
+    options = parser.parse_args()
+    if options.action == "build":
+        build()
+    elif options.action == "preview":
+        print(json.dumps(live_preview(options.run), indent=2))
+    else:
+        trace = report(options.trace, options.run)
+        if options.require_af_keys:
+            require_af_keys(trace)
+        elif options.require_power_down:
+            require_power_down(trace)
+        elif options.require_load:
+            require_load(trace)
+        if options.require_frame_clock:
+            require_frame_clock(trace)
+        if options.require_mount:
+            require_mount(trace)
+        if options.require_idt:
+            require_idt(trace)
+        print(json.dumps(trace, indent=2))

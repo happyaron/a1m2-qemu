@@ -1,0 +1,121 @@
+--- a/hw/arm/sony-a6700-cp.c
++++ b/hw/arm/sony-a6700-cp.c
+@@ -3439,6 +3439,9 @@
+ #define CP_SIO_FALLBACK_NS      100000
+ 
+ typedef struct CpSioX {
++    qemu_irq front_request;
++    QEMUTimer *front_timer;
++    bool front_sent;
+     uint32_t *r;                /* cp-sio-window storage words (keep) */
+     qemu_irq irq[CP_SIO_NCH];   /* GIC input INTID - 32 (keep) */
+     QEMUTimer *timer;           /* earliest of the six deadlines (keep) */
+@@ -3590,6 +3593,20 @@
+ static bool a7m4_cp_sio_peer_exchange(unsigned ch, uint8_t *w, unsigned len);
+ static uint64_t a7m4_cp_sio_clk_hz(void);
+ 
++/* ILCE-1M2 INTID 304 -> 0x798128. Signal after the synchronous
++ * transfer has completed so the guest can submit an async read. */
++static bool a7m4_front_lens_off;
++static bool cp_lens_detect_open;
++static void cp_front_request(void *opaque)
++{
++    CpSioX *m = opaque;
++
++    if (a7m4_front_lens_off && cp_lens_detect_open && !m->front_sent) {
++        error_printf("cp-front-lens: request INTID 304\n");
++        qemu_irq_pulse(m->front_request);
++    }
++}
++
+ static void cp_siox_fire(void *opaque)
+ {
+     CpSioX *m = opaque;
+@@ -3743,8 +3760,13 @@
+     for (ch = 0; ch < CP_SIO_NCH; ch++) {
+         m->irq[ch] = qdev_get_gpio_in(gic, CP_SIO_INTID0 + ch - 32);
+     }
++    m->front_request = qdev_get_gpio_in(gic, 304 - 32);
++    m->front_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_front_request, m);
+     m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cp_siox_fire, m);
+     b = a6700_snap_register("cp-sio-xfer", 0, m, sizeof(*m));
++    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSioX, front_request));
++    a6700_snap_keep(b, A6700_SNAP_FIELD(CpSioX, front_timer));
++    a6700_snap_timer(b, m->front_timer);
+     a6700_snap_keep(b, A6700_SNAP_FIELD(CpSioX, r));
+     a6700_snap_keep(b, A6700_SNAP_FIELD(CpSioX, irq));
+     a6700_snap_keep(b, A6700_SNAP_FIELD(CpSioX, timer));
+@@ -4109,7 +4131,6 @@
+ 
+ /* E9772 cp-lens-detect-open: defined with its contract next to the property accessors. */
+ #define CP_LENS_DETECT_RESET_HIGH "17.21"
+-static bool cp_lens_detect_open;
+ 
+ /*
+  * E9770 cp-mtg-ref-tick=on (opt-in, default off until verified): the MTG reference V ticks
+--- a/hw/arm/sony-a7m4-cp.c
++++ b/hw/arm/sony-a7m4-cp.c
+@@ -979,6 +979,20 @@
+ }
+ 
+ /* Hook for upstream cp_siox_fire (cp-sio-window=on + cp-sio-xfer=on) on SIO ch 5 */
++/* The ILCE-1M2 also reads mount power from Front record 3. */
++static bool a7m4_get_front_lens_off(Object *obj, Error **errp)
++{
++    return a7m4_front_lens_off;
++}
++
++static void a7m4_set_front_lens_off(Object *obj, bool value, Error **errp)
++{
++    if (cp_siox && !value) {
++        cp_siox->front_sent = false;
++    }
++    a7m4_front_lens_off = value;
++}
++
+ static bool a7m4_cp_sio_peer_exchange(unsigned ch, uint8_t *w, unsigned len)
+ {
+     A7m4FrontPeer *p = &a7m4_front_peer;
+@@ -1004,12 +1018,30 @@
+     }
+     if (tx[0] == 0x61) {
+         memcpy(w, p->rx_buf + 0x80, 0x80);
++        if (a7m4_front_lens_off && cp_lens_detect_open && !cp_siox->front_sent) {
++            /* One ms is a simulation choice. Retry on the next pair until polled. */
++            timer_mod(cp_siox->front_timer,
++                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
++        }
+         return true;
+     }
+     if (tx[0] == 0x31) {
+-        /* 1-block async TLV exchange (FUN_006984b2): empty valid 0x30 reply */
++        /* One-block async TLV exchange. */
+         memset(w, 0, 0x80);
+         w[0] = 0x30;
++        if (a7m4_front_lens_off && cp_lens_detect_open) {
++            /* CP 4.00 0x799888 indexes TLVs by type. 0x7999c6 reads
++             * type 3 byte 7: bit 1 valid, bit 0 lens logic power.
++             * Model a powered-down empty mount only. */
++            w[2] = 8;
++            w[4] = 3;
++            w[5] = 4;
++            w[11] = 2;
++            if (!cp_siox->front_sent) {
++                error_printf("cp-front-lens: TX 31, RX 30 record 3 status 02\n");
++                cp_siox->front_sent = true;
++            }
++        }
+         stw_le_p(w + 0x7E, a7m4_crc16_ccitt(w, 0x7E));
+         return true;
+     }
+@@ -1604,6 +1636,10 @@
+     object_class_property_set_description(oc, "cp-link-generic",
+                                           "[a7m4] address-translating DMAC list copier over cp-link "
+                                           "for the ILCE-7M4 ring geometry (default off)");
++    object_class_property_add_bool(oc, "cp-front-lens-off", a7m4_get_front_lens_off,
++                                   a7m4_set_front_lens_off);
++    object_class_property_set_description(oc, "cp-front-lens-off",
++        "[stand-in] ILCE-1M2 Front SIO5 empty mount power status (default off)");
+     object_class_property_add(oc, "cp-front-media-mask", "uint32",
+                               sony_a7m4_cp_get_front_media_mask,
+                               sony_a7m4_cp_set_front_media_mask, NULL, NULL);
