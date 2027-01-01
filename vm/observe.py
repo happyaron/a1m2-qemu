@@ -169,9 +169,56 @@ CP = {
     "seq_callback": (0x15b608,), "load_detection": (0x2a4148,),
     "result_callback": (0x84088e,),
 }
+JIRITSU = {
+    # SAR-documented fixed-slot loader landmarks (docs/01 VAs in libJiritsu.so).
+    "jiritsu_adj_set_file": (0x9008,),
+    "jiritsu_adj_set_file2": (0x983c,),
+    "jiritsu_adj_set_file_path": (0x8cc8,),
+    # Other useful chain landmarks in libJiritsu.so (from export dump).
+    "jiritsu_adj_set_firm": (0xaad0,),
+    "jiritsu_adj_compare_media": (0x9e10,),
+    "jiritsu_adj_get_file": (0x92f4,),
+    "jiritsu_adj_get_file2": (0xa188,),
+    "jiritsu_adj_get_file_hash": (0xb054,),
+    "jiritsu_adj_get_file_list": (0xa6e4,),
+    "jiritsu_adj_get_access_filename": (0x95fc,),
+    "jiritsu_cmd_start": (0x843c,),
+    "jiritsu_cmd_jiritsu_get_version": (0x898c,),
+    "jiritsu_cmd_factory": (0x8b54,),
+    "jiritsu_cmd_debug": (0x86d4,),
+    "jiritsu_ramdisk_mount": (0x8dec,),
+    "jiritsu_ramdisk_umount": (0x8e64,),
+    "jiritsu_sys_file_md5hash": (0x7340,),
+}
+SENSER = {
+    # libsencore.so service lifecycle
+    "senserInitStart": (0xcf80,),
+    "senserInitStop": (0xcfec,),
+    "senserInitRestart": (0xd03c,),
+    "senserRecvSend": (0xd0c0,),
+    "senserRecvSendPhys": (0xd13c,),
+    "senserRecvRcvPhys": (0xd140,),
+    "senserRecvCP": (0xd170,),
+    "senserRecvCP2": (0xd270,),
+    # Command-group dispatch entry points observed in strings.
+    "ProductInfoFunc": (0xeb8c,),
+    "FirmwareUpdateFunc": (0xecd8,),
+    "MiconAccessFunc": (0xec78,),
+    "AdjustControlFunc": (0x10414,),
+    "TestMode": (0xece0,),
+    "SonarFunc": (0xed6c,),
+    # Auth boundary (SAR's chain stage S2 mechanism)
+    "start_authentication_impl": (0xf370,),
+    # Plugin/communication bridge entry points.
+    "GetPluginModule": (0xdc38,),
+    "CreatePluginCommand": (0xe324,),
+    "HostCommunicationCommandDoExecute": (0xd4f0,),
+}
 IMAGES = [
     (LIB / "libAiDictionary.so", "01e372b36c3be210ea2f0d57a374c81c95a593f00dcc65d8625d7a9917485a99", 0, DICTIONARY),
     (LIB / "appFw.so", "d04cc70b41382a147ef5c67d7e86ba706d66526aee17619767b07cbb416b77ca", 0, APP),
+    (LIB / "libJiritsu.so", "e1bf563806b3bbf95c09e19e9a0282c49d32b22a56f686e4cca7fa720031cc4b", 0, JIRITSU),
+    (LIB / "libsencore.so", "451be2666adcfb75eb49c379fa75f53b48e3a609121b2a7faf55583575faa453", 0, SENSER),
     (DEV / "nflasha8_unpacked/cpapp-b.bin", "96b41427958c1b412b3e15c5bd9b51e34657ae1e1246344438b8368031ca4859", 0x108000, CP),
 ]
 
