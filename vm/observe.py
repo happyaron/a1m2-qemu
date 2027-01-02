@@ -131,6 +131,9 @@ CP = {
     "idt_params_copy": (0x5331aa,), "idt_resource": (0x52a7fc,),
     "idt_sync": (0x5330ec,), "idt_sync_state": (0x53310c,),
     "idt_dispatch": (0x533122,), "opd_process": (0x328a2c,),
+    "opd_pre": (0xbc5bf2,), "opd_submit": (0x329682,),
+    "opd_start_core1": (0x801a70,), "opd_start_core2": (0x801a7c,),
+    "opd_grid_decode": (0x322ace,), "opd_grid_read": (0x366c5e,),
     "opd_output": (0x328c08,), "opd_staging": (0x328c5a,),
     "opd_decode": (0x322978, 2, 1), "opd_status": (0x322ab2,),
     "opd_copy": (0x328f08,), "opd_publish": (0x328f10,),
@@ -451,6 +454,7 @@ def report(directory, run):
         result["input"]["custom"] = manifest.get("custom", manifest["slot7"]["kind"] != "stock")
         result["scripted_adam"] = "adam-stub-status=" in cmd
         log = (run / "cp/qemu.out").read_text(errors="replace")
+        result["frame_feed"] = feed_ticks(log)
         if "cp-frame-events=" in cmd:
             result["frame_events"] = {
                 "initial_mask": int(re.search(r"cp-frame-events=(\d+)", cmd)[1]),
@@ -478,6 +482,34 @@ def report(directory, run):
         result["commands"] = [[int(word, 16) for word in line.split()]
                               for line in re.findall(r"adam-stub: command ([0-9a-f ]+)", log)]
     return result
+
+
+def feed_ticks(log):
+    """Parse complete sampled sensor-feed records from the CP QEMU log."""
+    return [{"sequence": int(sequence), "index": int(index), "time_ns": int(time),
+             "sha256": digest}
+            for sequence, index, time, digest in re.findall(
+                r"^cp-frame-feed: sequence=(\d+) index=(\d+) time_ns=(\d+) "
+                r"sha256=([0-9a-f]{64})$", log, re.M)]
+
+
+def require_feed(trace, path):
+    """Require native frame progress and the first two distinct raw RGB24 inputs."""
+    require_frame_clock(trace)
+    frame_bytes = 640 * 480 * 3
+    with path.open("rb") as source:
+        size = os.fstat(source.fileno()).st_size
+        if size < 2 * frame_bytes or size % frame_bytes:
+            raise ValueError("Feed requires at least two complete 640x480 RGB24 frames")
+        hashes = [sha256(source.read(frame_bytes)).hexdigest() for _ in range(2)]
+    if hashes[0] == hashes[1]:
+        raise ValueError("Feed requires distinguishable first and second frames")
+    ticks = trace.get("frame_feed", [])[:2]
+    if (len(ticks) != 2 or [t["sequence"] for t in ticks] != [1, 2] or
+            [t["index"] for t in ticks] != [0, 1] or
+            ticks[1]["time_ns"] <= ticks[0]["time_ns"] or
+            [t["sha256"] for t in ticks] != hashes):
+        raise ValueError("Missing or mismatched first two sensor feed ticks")
 
 
 def load_requests(log):
@@ -732,6 +764,8 @@ if __name__ == "__main__":
                       help="Also require CP AF-ON and half-press interrupts with both levels")
     read.add_argument("--require-frame-clock", action="store_true",
                       help="Require IIF interrupt service and a released VD_CamOut wait")
+    read.add_argument("--require-feed", type=Path, metavar="FILE",
+                      help="Require native frame progress and matching first two RGB24 feed frames")
     read.add_argument("--require-mount", action="store_true",
                       help="Require Front async status and native empty-mount readiness")
     read.add_argument("--require-idt", action="store_true",
@@ -751,6 +785,8 @@ if __name__ == "__main__":
             require_load(trace)
         if options.require_frame_clock:
             require_frame_clock(trace)
+        if options.require_feed:
+            require_feed(trace, options.require_feed)
         if options.require_mount:
             require_mount(trace)
         if options.require_idt:

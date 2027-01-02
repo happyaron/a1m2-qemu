@@ -20,13 +20,14 @@ Run commands from the repository root. Use a short path without spaces or commas
 
 ### 1. Test the source and build the emulator
 
-The offline tests use Python 3.11 or newer. Session tests also need the pinned upstream checkout and run after bootstrap. No firmware is needed for this step.
+The offline tests use Python 3.11 or newer and a C compiler. Session tests also need the pinned upstream checkout and run after bootstrap. No firmware is needed for this step.
 
 ```sh
 python3 -B -m unittest discover -s tests
 tools/bootstrap.sh
 python3 -B -m unittest discover -s tests
 JOBS=4 vm/build.sh
+python3 -B -m unittest discover -s tests -p test_frame_device.py
 ```
 
 Bootstrap uses Git with sparse checkout support, curl, sha256sum and standard shell tools. It fetches the pinned [source dependencies](NOTICE.md) into ignored `references/` and verifies the QEMU archive. It does not fetch firmware or install the optional SDKs.

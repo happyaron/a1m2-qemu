@@ -2,6 +2,7 @@
 # Persistent paired AP/CP emulator. Socket paths and logs are local to this host.
 set -eu
 umask 077
+caller=$PWD
 cd "$(dirname "$0")/.."
 if [ ! -f references/a7iv-qemu/inputs/1m2-emu.py ]; then
     echo "Run tools/bootstrap.sh and vm/build.sh first." >&2
@@ -76,6 +77,21 @@ case "$action" in
             ILCE_VM_IDT=$(python3 -B ../../vm/idt.py "$inputs")
             export ILCE_VM_IDT
             shift
+        fi
+        if [ "${1:-}" = "--idt-sa" ]; then
+            cp_opts="$cp_opts,cp-idt-sa=on"
+            shift
+        fi
+        if [ "${1:-}" = "--feed" ]; then
+            case "$2" in
+                /*) feed=$2 ;;
+                *) feed=$caller/$2 ;;
+            esac
+            case "$feed" in
+                *,*) echo "QEMU feed paths cannot include commas" >&2; exit 1 ;;
+            esac
+            cp_opts="$cp_opts,cp-frame-source=$feed"
+            shift 2
         fi
         if [ "${1:-}" = "--mmio" ]; then
             cp_opts="$cp_opts,mmio-trace=on"

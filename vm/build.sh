@@ -16,7 +16,7 @@ export VM_DIR="$PWD/../../vm"
 # shellcheck disable=SC2016
 sed -e 's/^ninja -j.* qemu-system-aarch64$/ninja -j"$JOBS" qemu-system-aarch64/' \
     -e '/^mkdir -p "$SRC\/build"/i\
-(cd "$SRC" && patch -p1 -f < "$VM_DIR/pcie-copy.patch" && patch -p1 -f < "$VM_DIR/video-plane.patch" && patch -p1 -f < "$VM_DIR/adam-window.patch" && patch -p1 -f < "$VM_DIR/adam-completion.patch" && patch -p1 -f < "$VM_DIR/af-keys.patch" && patch -p1 -f < "$VM_DIR/frame-clock.patch" && patch -p1 -f < "$VM_DIR/front-lens.patch")\
+(cd "$SRC" && patch -p1 -f < "$VM_DIR/pcie-copy.patch" && patch -p1 -f < "$VM_DIR/video-plane.patch" && patch -p1 -f < "$VM_DIR/adam-window.patch" && patch -p1 -f < "$VM_DIR/adam-completion.patch" && patch -p1 -f < "$VM_DIR/af-keys.patch" && patch -p1 -f < "$VM_DIR/frame-clock.patch" && patch -p1 -f < "$VM_DIR/front-lens.patch" && patch -p1 -f < "$VM_DIR/frame-feed.patch")\
 if ! (cd "$SRC" && patch -R -p1 --dry-run -sf < "$VM_DIR/sensor-bus.patch" >/dev/null); then\
     (cd "$SRC" && patch -p1 -f < "$VM_DIR/sensor-bus.patch")\
 fi' \

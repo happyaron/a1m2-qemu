@@ -41,3 +41,22 @@ Build the observer, then follow [the paired control run](recognition.md) with th
 | Did either output reach exposure control? | `opd_a_sequence_write`, `opd_b_sequence_write`, corresponding valid bytes and `ec_seq_changed` |
 
 The camera-step flag is also used by the adjustment sequencer. Its value alone cannot diagnose normal preview. Repeated zeros from the startup clear and status 8 from buffer initialization are insufficient evidence of an OPD job. Check the first-hit order and the writer addresses.
+
+## Run a control and a feed
+
+Rebuild with `vm/build.sh` and `python3 -B vm/observe.py build`. The [recognition procedure](recognition.md) describes the local stock profile and matching capture for `--adam`. Use the same shooting mode in each run. Start the control first by omitting only `--feed private/pair.rgb`. Save a preview sample, stop that session, then repeat with the feed. Keep a distinct trace and run directory for each.
+
+```sh
+vm/session.sh status
+vm/session.sh --adam --trace start --frame-events 3 --front-lens-off --idt --idt-sa --feed private/pair.rgb
+# Operate the running camera, then set run_dir and trace_dir from THIS start.
+python3 -B vm/observe.py preview "$run_dir" > private/feed-preview.json
+vm/session.sh --adam --trace stop
+python3 -B vm/observe.py report "$trace_dir" --run "$run_dir" \
+  --require-power-down --require-mount --require-idt --require-frame-clock \
+  --require-feed private/pair.rgb > private/feed-report.json
+```
+
+Omit `--require-feed` for the control. `--idt-sa` enables the SA peripheral independently of the IDT preload. The source is optional and needs frame-event bit 0. Use an immutable local file with no commas in its path. QEMU maps the file read-only and loops from index 0. A pending IIF interrupt retains the current frame until the guest acknowledges it. The `frame_feed` report samples the first eight latches, then powers of two. The feed check requires an acknowledged guest clock path plus increasing virtual timestamps and hashes matching two distinct source frames. A single still can loop but cannot pass the two-frame check.
+
+After building QEMU, run `python3 -B -m unittest discover -s tests -p test_frame_device.py` for a firmware-free device test. It drives the registers through QEMU's stdio qtest interface with the CPUs stopped. It checks virtual timing, interrupt acknowledgment, frame ownership and wraparound.

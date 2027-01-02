@@ -1,0 +1,141 @@
+--- a/hw/arm/sony-a6700-cp.c
++++ b/hw/arm/sony-a6700-cp.c
+@@ -689,6 +689,9 @@
+     bool vph_pnl_frame;      /* E9644: VPH_PNL frame -> MTG VFC2 0xF5411484 += 1 and unit-2 input 15 */
+     bool vph_line_frame;     /* E9797: VPH_LINE frame -> MTG VFC3 0xF54114BC += 1 and unit-2 input 16 */
+     uint32_t frame_events;  /* opt-in CP frame timing sources */
++    char *frame_source;
++    GMappedFile *frame_file;
++    uint64_t frame_sequence;
+     bool camv_sync;          /* E9767: camera V -> MTG VFC0 0xF5411414 += 1, unit-0 input 22 and unit-0 timers */
+     bool mtg_ref_tick;       /* E9770: MTG REF_HD / REF_24 -> INTID 0xCA / 0xCD, VFC9 0xF541164C += 1 */
+     bool mtg_status;         /* E9607: MTG status bit 28 of 0xF5410800 reads 1 while RECV sync is enabled [A] */
+@@ -5090,6 +5093,65 @@
+ static QEMUTimer *cp_frame_timer;
+ static SonyA6700CpState *cp_frame_board;
+ 
++#define CP_FRAME_BYTES (640u * 480u * 3u)
++
++static const uint8_t *cp_frame_rgb(SonyA6700CpState *s)
++{
++    gsize frames = g_mapped_file_get_length(s->frame_file) / CP_FRAME_BYTES;
++    gsize index = (s->frame_sequence - 1) % frames;
++
++    return (const uint8_t *)g_mapped_file_get_contents(s->frame_file) +
++           index * CP_FRAME_BYTES;
++}
++
++/* Start-of-frame follows the guest's IIF phase. An unacknowledged
++ * interrupt still owns its frame, even across a second vertical tick. */
++static void cp_frame_latch(SonyA6700CpState *s, int64_t now)
++{
++    uint64_t seq = ++s->frame_sequence;
++
++    if (seq <= 8 || (seq & (seq - 1)) == 0) {
++        gsize frames = g_mapped_file_get_length(s->frame_file) / CP_FRAME_BYTES;
++        g_autofree char *hash = g_compute_checksum_for_data(
++            G_CHECKSUM_SHA256, cp_frame_rgb(s), CP_FRAME_BYTES);
++
++        error_printf("cp-frame-feed: sequence=%" PRIu64 " index=%" PRIu64
++                     " time_ns=%" PRId64 " sha256=%s\n",
++                     seq, (seq - 1) % frames, now, hash);
++    }
++}
++
++static void cp_frame_close(Notifier *n, void *data)
++{
++    g_mapped_file_unref(cp_frame_board->frame_file);
++}
++
++static void cp_frame_open(SonyA6700CpState *s)
++{
++    static Notifier on_exit = { .notify = cp_frame_close };
++    GError *err = NULL;
++    gsize len;
++
++    if (!(s->frame_events & 1) || cp_frame_board != s || !cp_sgc1) {
++        error_report("cp-frame-source needs active CamV, IIF and frame event bit 0");
++        exit(1);
++    }
++    s->frame_file = g_mapped_file_new(s->frame_source, false, &err);
++    if (!s->frame_file) {
++        error_report("cp-frame-source: %s", err->message);
++        exit(1);
++    }
++    len = g_mapped_file_get_length(s->frame_file);
++    if (!len || len % CP_FRAME_BYTES) {
++        error_report("cp-frame-source needs whole 640x480 RGB24 frames");
++        exit(1);
++    }
++    qemu_add_exit_notifier(&on_exit);
++    a6700_snap_register("cp-frame-feed", 0, &s->frame_sequence,
++                        sizeof(s->frame_sequence));
++    error_printf("cp-frame-feed: opened %zu RGB24 frames\n", len / CP_FRAME_BYTES);
++}
++
+ static void cp_iif_update(void)
+ {
+     uint32_t *r = cp_iif->r;
+@@ -5146,6 +5208,9 @@
+     if ((mask & 1) && (r[0] & r[0x10 / 4] & r[0x50 / 4] & 1) &&
+         (cp_sgc1->r[0] & 1) &&
+         (cp_sgc1->r[0x10 / 4] & 1) && (cp_sgc1->r[0x0c / 4] & BIT(16))) {
++        if (cp_frame_board->frame_file && !(r[0x48 / 4] & 1)) {
++            cp_frame_latch(cp_frame_board, now);
++        }
+         r[0x48 / 4] |= 1;
+         cp_iif_update();
+     }
+@@ -9084,11 +9149,14 @@
+                 b = a6700_snap_register("cp-frame-events", 0, &s->frame_events,
+                                         sizeof(s->frame_events));
+                 a6700_snap_timer(b, cp_frame_timer);
+-                error_printf("cp-frame-events: mask %u, IIF INTID 48, timing only\n",
++                error_printf("cp-frame-events: mask %u, IIF INTID 48\n",
+                              s->frame_events);
+             }
+         }
+     }
++    if (s->frame_source) {
++        cp_frame_open(s);
++    }
+     if (s->zpd_window) {
+         /*
+          * [A] cp-zpd-window: exactly the one measured ZPD CamCore page
+@@ -9676,6 +9744,25 @@
+     SONY_A6700_CP_MACHINE(obj)->zpd_window = value;
+ }
+ 
++static char *cp_get_frame_source(Object *obj, Error **errp)
++{
++    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
++
++    return g_strdup(s->frame_source ? s->frame_source : "");
++}
++
++static void cp_set_frame_source(Object *obj, const char *value, Error **errp)
++{
++    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
++
++    if (phase_check(PHASE_MACHINE_READY)) {
++        error_setg(errp, "Set cp-frame-source at startup");
++        return;
++    }
++    g_free(s->frame_source);
++    s->frame_source = g_strdup(value);
++}
++
+ static void cp_get_frame_events(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+ {
+@@ -10881,6 +10968,10 @@
+                                           "0xF5801000, 0xF5807000, "
+                                           "0xF5808000..0xF580FFFF stay "
+                                           "fail-closed (default: on (E9605), =off for a control)");
++    object_class_property_add_str(oc, "cp-frame-source", cp_get_frame_source,
++                                  cp_set_frame_source);
++    object_class_property_set_description(oc, "cp-frame-source",
++        "Loop packed 640x480 RGB24 on new IIF starts (default off)");
+     object_class_property_add(oc, "cp-frame-events", "uint32",
+                               cp_get_frame_events, cp_set_frame_events, NULL, NULL);
+     object_class_property_set_description(oc, "cp-frame-events",
