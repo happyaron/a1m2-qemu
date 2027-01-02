@@ -1,13 +1,15 @@
 /* ILCE-1M2 CP 4.00. Two frame buffers (0x15deda, 0x15def2) and the
  * contiguous working allocations for IDs 5, 4, 1, 2 (0x154bc8).
  * Only the CP-to-Adam writes are implemented here. */
+#define CP_ADAM_SCENE_LIST 0x10496000
+#define CP_ADAM_SCENE_LIST_SIZE 0x4d0
 #define CP_ADAM_SEMA_FRAME_SIZE 0x70800
 #define CP_ADAM_SEMA_LIST 0x104dfe00
 #define CP_ADAM_SEMA_LIST_SIZE 0x63c
 
 static struct {
     uint32_t first, bytes, transfers, sema_source;
-    bool captured;
+    bool captured, scene_captured;
     uint8_t frames[2 * 0x258000];
     uint8_t work[0x10757600 - 0x10496000];
 } cp_adam_io;
@@ -53,6 +55,14 @@ static void cp_adam_io_flush(void)
         cp_adam_io.captured = true;
         if (path && !g_file_set_contents(path, (const char *)list, CP_ADAM_SEMA_LIST_SIZE, NULL)) {
             error_report("adam-dma: cannot save the first segmentation list");
+        }
+    }
+    if (!cp_adam_io.scene_captured && addr == CP_ADAM_SCENE_LIST && bytes == CP_ADAM_SCENE_LIST_SIZE) {
+        const char *path = g_getenv("ILCE_VM_ADAM_SCENE");
+
+        cp_adam_io.scene_captured = true;
+        if (path && !g_file_set_contents(path, (const char *)cp_adam_io_at(addr, bytes), bytes, NULL)) {
+            error_report("adam-dma: cannot save the first scene list");
         }
     }
     cp_adam_io.bytes = 0;

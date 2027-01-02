@@ -1,16 +1,35 @@
-/* CP 4.00 legacy Adam SPI, SSI channel 0. Command transport only.
+/* CP 4.00 legacy Adam SPI, SSI channel 0. Command writes and bounded reply reads.
  * CP 0x163860, 0x16397c, 0x163d2c use P0.7 for three handshakes.
  * Each request is answered by a modeled GPIO4 edge after 20 us. */
+static bool cp_adam_ssi_source(uint32_t addr, uint32_t bytes, uint8_t *dest);
+static void cp_adam_job_read(void);
+
 static struct {
     uint32_t regs[0x100 / 4];
     uint8_t header[16], payload[16];
     unsigned count;
     enum { SSI_IDLE, SSI_HEADER, SSI_PAYLOAD, SSI_STATUS } phase;
-    uint8_t staging[16];
+    uint8_t staging[64];
+    uint32_t rx_bytes;
+    bool rx_armed;
     bool high, staged, receipt_ready;
 } adam_ssi;
 static qemu_irq adam_ssi_ready, adam_ssi_dma_irq[2];
 static QEMUTimer *adam_ssi_timer;
+static uint32_t *adam_ssi_dma0;
+
+static void adam_ssi_dma_done(uint32_t *r, unsigned bank)
+{
+    unsigned channel = bank ? 1 : 3;
+    uint32_t bit = BIT(channel);
+    uint32_t *ch = r + (0x100 + 0x20 * channel) / 4;
+
+    ch[4] &= ~1u;
+    ch[3] &= ~0xfffu;
+    r[0] |= bit;
+    r[1] |= bit;
+    qemu_irq_raise(adam_ssi_dma_irq[bank]);
+}
 
 static void adam_ssi_edge(void *opaque)
 {
@@ -41,14 +60,34 @@ static void adam_ssi_request(void *opaque, int n, int level)
                      ldl_le_p(adam_ssi.header), ldl_le_p(adam_ssi.header + 4),
                      ldl_le_p(adam_ssi.header + 8), ldl_le_p(adam_ssi.header + 12),
                      adam_ssi.count);
-        if (adam_ssi.count != 16 || ldl_le_p(adam_ssi.header) != 0x501 ||
-            ldl_le_p(adam_ssi.header + 4) != CP_ADAM_FE_BASE ||
-            ldl_le_p(adam_ssi.header + 8) != 16 || ldl_le_p(adam_ssi.header + 12)) {
+        if (adam_ssi.count != 16 || ldl_le_p(adam_ssi.header + 12)) {
+            return;
+        }
+        adam_ssi.rx_bytes = 0;
+        if (ldl_le_p(adam_ssi.header) == 0x500) {
+            uint32_t nbytes = ldl_le_p(adam_ssi.header + 8);
+
+            if (nbytes > sizeof(adam_ssi.staging) ||
+                !cp_adam_ssi_source(ldl_le_p(adam_ssi.header + 4), nbytes, adam_ssi.staging)) {
+                return;
+            }
+            adam_ssi.rx_bytes = nbytes;
+        } else if (ldl_le_p(adam_ssi.header) != 0x501 ||
+                   ldl_le_p(adam_ssi.header + 4) != CP_ADAM_FE_BASE ||
+                   ldl_le_p(adam_ssi.header + 8) != 16) {
             return;
         }
         adam_ssi.phase = SSI_PAYLOAD;
         break;
     case SSI_PAYLOAD:
+        if (adam_ssi.rx_bytes) {
+            if (adam_ssi.count != adam_ssi.rx_bytes || adam_ssi.staged) {
+                return;
+            }
+            cp_adam_job_read();
+            adam_ssi.phase = SSI_STATUS;
+            break;
+        }
         if (adam_ssi.count != 16) {
             error_printf("adam-ssi: incomplete payload bytes=%u\n", adam_ssi.count);
             return;
@@ -98,6 +137,14 @@ static void adam_ssi_write(void *opaque, hwaddr off, uint64_t value, unsigned si
     if (adam_ssi.phase == SSI_HEADER && adam_ssi.count < 16) {
         stw_le_p(adam_ssi.header + adam_ssi.count, value);
         adam_ssi.count += 2;
+    } else if (adam_ssi.phase == SSI_PAYLOAD && adam_ssi.rx_bytes) {
+        /* CmdRead starts RX DMA, then writes one dummy word for clocks. */
+        if (adam_ssi.rx_armed && value == 0xff) {
+            adam_ssi.rx_armed = false;
+            adam_ssi.staged = true;
+            adam_ssi.count = adam_ssi.rx_bytes;
+            adam_ssi_dma_done(adam_ssi_dma0, 0);
+        }
     } else if (adam_ssi.phase == SSI_PAYLOAD && adam_ssi.count + size <= 16) {
         stn_le_p(adam_ssi.payload + adam_ssi.count, size, value);
         adam_ssi.count += size;
@@ -136,10 +183,25 @@ static void adam_ssi_dma(uint32_t *regs, hwaddr off, uint32_t value)
     bytes = (ch[3] & 0xfff) << ((ch[3] >> 18) & 7);
     error_printf("adam-ssi: DMA%u %08x -> %08x control=%08x bytes=%u\n",
                  8 * bank + channel, ch[0], ch[1], ch[3], bytes);
-    if (bytes != 16 || ch[2]) {
+    if (bytes != (adam_ssi.rx_bytes ? adam_ssi.rx_bytes : 16) || ch[2]) {
         return;
     }
-    if (bank && ch[0] == 0x0131bd80 && ch[1] == 0xf6001800) {
+    if (adam_ssi.rx_bytes) {
+        uint32_t destination = bytes == 16 ? 0x0131bdc0 : 0x0139a780;
+
+        if (!bank && ch[0] == 0xf101c060 && ch[1] == 0xf6001800 &&
+            !adam_ssi.count && (adam_ssi.regs[0x4c / 4] & 1)) {
+            adam_ssi_dma0 = r;
+            adam_ssi.rx_armed = true;
+            return;
+        }
+        if (!bank || ch[0] != 0xf6001800 || ch[1] != destination || !adam_ssi.staged ||
+            address_space_write(&address_space_memory, destination, MEMTXATTRS_UNSPECIFIED,
+                                adam_ssi.staging, bytes) != MEMTX_OK) {
+            return;
+        }
+        adam_ssi.staged = false;
+    } else if (bank && ch[0] == 0x0131bd80 && ch[1] == 0xf6001800) {
         if (address_space_read(&address_space_memory, ch[0], MEMTXATTRS_UNSPECIFIED,
                                adam_ssi.staging, bytes) != MEMTX_OK) {
             return;
@@ -154,11 +216,7 @@ static void adam_ssi_dma(uint32_t *regs, hwaddr off, uint32_t value)
     } else {
         return;
     }
-    ch[4] &= ~1u;
-    ch[3] &= ~0xfffu;
-    r[0] |= bit;
-    r[1] |= bit;
-    qemu_irq_raise(adam_ssi_dma_irq[bank]);
+    adam_ssi_dma_done(r, bank);
 }
 
 static void adam_ssi_create(MemoryRegion *sysmem, DeviceState *gpio, DeviceState *gic)
