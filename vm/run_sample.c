@@ -9,7 +9,9 @@
 #include <string.h>
 #include <VX/vx_khr_nn.h>
 #include <VX/vx_khr_import_kernel.h>
+#ifndef VSIM_NBG_6414
 #include <tim/utils/nbg_parser/nbg_parser.h>
+#endif
 
 #define CHECK(call) do { int status = (call); if (status != 0) { \
     fprintf(stderr, "%s failed with %d\n", #call, status); exit(1); \
@@ -21,12 +23,35 @@ typedef struct {
     vx_uint32 rank;
 } Buffer;
 
-static Buffer bind_tensor(vx_context context, vx_node node, nbg_parser_data meta, unsigned i, unsigned inputs) {
+static Buffer bind_tensor(vx_context context, vx_node node, void *meta, unsigned i, unsigned inputs) {
     Buffer b = {.bytes = 1};
     vx_uint32 dims[6];
     vx_tensor_create_params_t spec = {
         .sizes = dims, .data_format = VX_TYPE_UINT8, .quant_format = VX_QUANT_AFFINE_SCALE
     };
+#ifdef VSIM_NBG_6414
+    // The external parser stops at NBG 0x10014. Query the imported kernel
+    // directly so 0x10016 (slot 18) uses the SDK's own tensor metadata.
+    (void)meta;
+    vx_parameter param = vxGetParameterByIndex(node, i);
+    vx_meta_format format;
+    vx_enum type, quant, direction;
+    vx_size rank;
+    CHECK(vxQueryParameter(param, VX_PARAMETER_DIRECTION, &direction, sizeof direction));
+    CHECK(vxQueryParameter(param, VX_PARAMETER_META_FORMAT, &format, sizeof format));
+    CHECK(vxQueryMetaFormatAttribute(format, VX_TENSOR_DATA_TYPE, &type, sizeof type));
+    CHECK(vxQueryMetaFormatAttribute(format, VX_TENSOR_QUANT_FORMAT, &quant, sizeof quant));
+    CHECK(vxQueryMetaFormatAttribute(format, VX_TENSOR_NUMBER_OF_DIMS, &rank, sizeof rank));
+    if (direction != (i < inputs ? VX_INPUT : VX_OUTPUT) || type != VX_TYPE_UINT8 ||
+        quant != VX_QUANT_AFFINE_SCALE || !rank || rank > 6)
+        exit(1);
+    b.rank = rank;
+    CHECK(vxQueryMetaFormatAttribute(format, VX_TENSOR_DIMS, b.shape, rank * sizeof *b.shape));
+    for (unsigned j = 0; j < rank; j++) dims[j] = b.shape[j];
+    CHECK(vxQueryMetaFormatAttribute(format, VX_TENSOR_SCALE, &spec.quant_data.affine.scale, sizeof(float)));
+    CHECK(vxQueryMetaFormatAttribute(format, VX_TENSOR_ZERO_POINT, &spec.quant_data.affine.zeroPoint, sizeof(int)));
+    CHECK(vxReleaseParameter(&param));
+#else
     unsigned index = i < inputs ? i : i - inputs;
     // The 6.4.8 runtime lacks the parameter metadata query used by the newer probe.
     nbg_status_e (*query)(nbg_parser_data, unsigned, unsigned, void *, unsigned) =
@@ -40,6 +65,7 @@ static Buffer bind_tensor(vx_context context, vx_node node, nbg_parser_data meta
     CHECK(query(meta, index, NBG_PARSER_BUFFER_PROP_DIMENSIONS, dims, sizeof dims));
     CHECK(query(meta, index, NBG_PARSER_BUFFER_PROP_SCALE, &spec.quant_data.affine.scale, sizeof(float)));
     CHECK(query(meta, index, NBG_PARSER_BUFFER_PROP_ZERO_POINT, &spec.quant_data.affine.zeroPoint, sizeof(int)));
+#endif
     spec.num_of_dims = b.rank;
     for (unsigned j = 0; j < b.rank; j++) {
         b.shape[j] = dims[j];
@@ -57,7 +83,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: run_sample model.nb input.raw [input2.raw ...]\n");
         return 2;
     }
-    FILE *file = fopen(argv[1], "rb");
+    FILE *file;
+#ifdef VSIM_NBG_6414
+    void *meta = NULL;
+    unsigned inputs = argc - 2, total;
+#else
+    file = fopen(argv[1], "rb");
     if (!file || fseek(file, 0, SEEK_END)) return 1;
     long size = ftell(file);
     if (size < 512 || size > UINT32_MAX) return 1;
@@ -74,13 +105,18 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Graph requires %u raw input files, got %d\n", inputs, argc - 2);
         return 2;
     }
+    unsigned total = inputs + outputs;
+#endif
     vx_context context = vxCreateContext();
     vx_graph graph = vxCreateGraph(context);
     vx_kernel kernel = vxImportKernelFromURL(context, VX_VIVANTE_IMPORT_KERNEL_FROM_FILE, argv[1]);
     CHECK(vxGetStatus((vx_reference)kernel));
     vx_node node = vxCreateGenericNode(graph, kernel);
     CHECK(vxGetStatus((vx_reference)node));
-    unsigned total = inputs + outputs;
+#ifdef VSIM_NBG_6414
+    CHECK(vxQueryKernel(kernel, VX_KERNEL_PARAMETERS, &total, sizeof total));
+    if (total <= inputs) return 1;
+#endif
     Buffer *io = calloc(total, sizeof *io);
     vx_size capacity = 0;
     for (unsigned i = 0; i < total; i++) {
@@ -134,9 +170,11 @@ int main(int argc, char **argv) {
     vxReleaseKernel(&kernel);
     vxReleaseGraph(&graph);
     vxReleaseContext(&context);
+#ifndef VSIM_NBG_6414
     CHECK(nbg_parser_destroy(meta));
-    free(io);
     free(data);
+#endif
+    free(io);
     free(buf);
     return 0;
 }

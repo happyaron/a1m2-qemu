@@ -1,8 +1,9 @@
-"""Run the unchanged ILCE-1M2 4.00 segmentation and scene graphs in the 6.4.14 simulator."""
+"""Run unchanged ILCE-1M2 4.00 compiled networks in the 6.4.14 simulator."""
 from hashlib import sha256
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 if __package__:
@@ -29,14 +30,16 @@ def build_simulator(directory):
 
 
 def simulate(exe, graph, image, prior):
-    return run_stock(exe, 5, graph, (image, prior), (3 * PIXELS, PIXELS), PIXELS)
+    (mask,), _ = run_stock(exe, 5, graph, (image, prior), (3 * PIXELS, PIXELS), (PIXELS,))
+    return mask
 
 
 def simulate_scene(exe, graph, image):
-    return run_stock(exe, 4, graph, (image,), (224 * 224 * 3,), 13)
+    (scores,), _ = run_stock(exe, 4, graph, (image,), (224 * 224 * 3,), (13,))
+    return scores
 
 
-def run_stock(exe, slot, graph, inputs, lengths, output_size):
+def run_stock(exe, slot, graph, inputs, lengths, output_sizes):
     if sha256(graph).hexdigest() != SLOTS[slot]["sha256"]:
         raise ValueError(f"Expected byte-identical stock slot {slot}")
     if tuple(map(len, inputs)) != lengths:
@@ -50,9 +53,19 @@ def run_stock(exe, slot, graph, inputs, lengths, output_size):
         for index, tensor in enumerate(inputs):
             names.append(f"input_{index}.raw")
             (work / names[-1]).write_bytes(tensor)
-        subprocess.run([exe, "stock.nb", *names], cwd=work, env=env,
-                       stdout=subprocess.PIPE, check=True, timeout=300)
-        result = (work / "output_00.raw").read_bytes()
-        if len(result) != output_size or result == b"\x5a" * output_size:
-            raise ValueError(f"Missing or incomplete slot {slot} output")
-        return result
+        process = subprocess.run([exe, "stock.nb", *names], cwd=work, env=env,
+                                 capture_output=True, timeout=300)
+        overlaps = (process.stdout + process.stderr).count(b"Warning: SRAM overlap")
+        for line in process.stderr.splitlines():
+            if not line.startswith(b"Warning: SRAM overlap"):
+                print(line.decode(errors="replace"), file=sys.stderr)
+        process.check_returncode()
+        if overlaps:
+            print(f"Simulator reported {overlaps} SRAM overlap warnings for slot {slot}", file=sys.stderr)
+        outputs = []
+        for path, size in zip(sorted(work.glob("output_*.raw")), output_sizes, strict=True):
+            result = path.read_bytes()
+            if len(result) != size or result == b"\x5a" * size:
+                raise ValueError(f"Missing or incomplete slot {slot} output {path.name}")
+            outputs.append(result)
+        return outputs, overlaps

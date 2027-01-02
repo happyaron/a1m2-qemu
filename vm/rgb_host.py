@@ -20,15 +20,15 @@ def build_simulator(directory):
             "Set TIM_VX_SDK for the parser checkout and TIM_VX_RGB_SDK for the 6.4.8 runtime.")
     if "6.4.8" not in (SDK / "VERSION").read_text():
         raise ValueError("Use the 6.4.8 runtime for TIM_VX_RGB_SDK. See docs/rgb.md.")
-    return compile_runner(directory, SDK)
+    return compile_runner(directory, SDK, "-I", TIM_VX.parents[1] / "include", PARSER)
 
 
 def compile_runner(directory, sdk, *flags):
     program = Path(directory).resolve() / "run_sample"
     subprocess.run([
         *shlex.split(os.environ.get("CC", "cc")), "-std=gnu11", "-Wall", "-Wextra",
-        *flags, "-I", sdk / "include", "-I", TIM_VX.parents[1] / "include", "-L", sdk / "lib",
-        f"-Wl,-rpath-link,{sdk}/lib", ROOT / "vm/run_sample.c", PARSER,
+        *flags, "-I", sdk / "include", "-L", sdk / "lib",
+        f"-Wl,-rpath-link,{sdk}/lib", ROOT / "vm/run_sample.c",
         "-lOpenVX", "-ldl", "-o", program,
     ], check=True)
     return program
