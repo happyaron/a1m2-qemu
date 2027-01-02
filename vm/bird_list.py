@@ -97,7 +97,7 @@ def require_eye(trace):
     published = samples.get("xed_publish", [])
     output = samples.get("xed_output", [])
     if (not published or not output or published[0]["count"] != 3 or
-            published[0]["first"] != output[0] or not output[0]["valid"] or output[0]["target"] != 2 or
+            published[0]["records"] != output[:3] or not output[0]["valid"] or output[0]["target"] != 2 or
             samples.get("bird_invalid", [])[:1] != [0]):
         raise ValueError("Missing a valid Bird record in the first CP publication")
     record = output[0]
@@ -109,3 +109,36 @@ def require_eye(trace):
                 0 <= point["x"] < 640 and 0 <= point["y"] < 360):
             return dict(eye=name, **point)
     raise ValueError("No in-frame Bird eye passed the observed CP thresholds")
+
+
+def require_mixed(trace, execution):
+    """Match one combined HIF command to both completed CP destination buffers."""
+    regions = execution["regions"]
+    eye_bytes = 0xa0 + regions * 0x180
+    size = eye_bytes + 0x260
+    frame = execution["frame_sha256"]
+    result = execution["result_sha256"]
+    events = trace["mixed"]
+    signatures = [f"matched frame={frame} result={result}", "ack=1",
+                  f"read bytes={size} sha256={result}"]
+    if (not 1 <= regions <= 8 or execution["graph_ids"] != [7] * regions + [8] or
+            execution["graph_sha256"] != {str(s): SLOTS[s]["sha256"] for s in (7, 8)} or
+            execution["command"] != COMMAND or execution["ack"] != [*COMMAND[:3], 1] or
+            not any(events[i:i + 3] == signatures for i in range(len(events)))):
+        raise ValueError("Missing the combined XED and XHD command or reply")
+    writes = trace["adam_writes"]
+    if not any(
+            write["bytes"] == detector_list.FRAME_BYTES and write["sha256"] == frame and
+            data["address"] == hex(LIST) and data["sha256"] == execution["list_sha256"] and
+            params["address"] == hex(PARAMS) and params["sha256"] == execution["parameters_sha256"]
+            for write, data, params in zip(writes, writes[1:], writes[2:])):
+        raise ValueError("Mixed job differs from the uploaded frame, list or parameters")
+    for job in trace["cp"]["samples"].get("adam_job_done", []):
+        copies = job.get("copies", [])
+        if (job["status"] == 0 and job["target"] == "0x68ae15" and
+                job.get("result_sha256") == result and
+                [(copy["adam"], copy["bytes"]) for copy in copies] ==
+                [(hex(0x0fff0000), eye_bytes), (hex(0x0fff0000 + eye_bytes), 0x260)]):
+            return dict(graph_ids=execution["graph_ids"], result_sha256=result,
+                        destinations=[copy["cp"] for copy in copies], count=execution["count"])
+    raise ValueError("Missing the matching eye and body buffers at the CP callback")

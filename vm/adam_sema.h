@@ -6,11 +6,15 @@ typedef struct CpAdamJob {
     uint32_t list, bytes, command_size, source_offset, result, result_size;
 } CpAdamJob;
 
-enum { JOB_SEMA, JOB_SCENE, JOB_XED, JOB_EMPTY = JOB_XED + 8 };
+enum { JOB_SEMA, JOB_SCENE, JOB_XED, JOB_MIXED = JOB_XED + 8, JOB_EMPTY = JOB_MIXED + 8 };
 /* The CP read length includes 0xa0 bytes of header and 0x180 per crop. */
 #define XED_JOB(n) { "BIRDXED" #n, "xed", \
     "42f735d7b31471fe811e6cfbf2e49104be59d1e0a3f17879175cab4dfd619ea4", \
     9179216, 1808960, 0x10752600, 0x180, 0x180, 0x64, 0x0fff0000, 0xa0 + 0x180 * (n) }
+/* XED followed by one XHD entry. The digest covers graph 7 then graph 8. */
+#define MIXED_JOB(n) { "BIRDMIX" #n, "mixed", \
+    "20adca5f8d073fa13adeecc22c6379e4b85ed63bb4c2420258a8c8043c3e0388", \
+    9179216, 1808960, 0x10752600, 0x180, 0x180, 0x64, 0x0fff0000, 0x300 + 0x180 * (n) }
 static const CpAdamJob cp_adam_jobs[] = {
     [JOB_SEMA] = { "SEMA0001", "sema", "b83620bfbf0e695768043cc59be3aa4fcee034445e45e8925b681a1ae12fa1f6",
       4058320, 2546112, CP_ADAM_SEMA_LIST, CP_ADAM_SEMA_LIST_SIZE, 0x550, 0xa4, 0x10518840, 0x900 },
@@ -18,7 +22,10 @@ static const CpAdamJob cp_adam_jobs[] = {
       1786160, 2272128, CP_ADAM_SCENE_LIST, CP_ADAM_SCENE_LIST_SIZE, 0x4d0, 0x78, 0x104dfcd0, 64 },
     XED_JOB(1), XED_JOB(2), XED_JOB(3), XED_JOB(4),
     XED_JOB(5), XED_JOB(6), XED_JOB(7), XED_JOB(8),
+    MIXED_JOB(1), MIXED_JOB(2), MIXED_JOB(3), MIXED_JOB(4),
+    MIXED_JOB(5), MIXED_JOB(6), MIXED_JOB(7), MIXED_JOB(8),
 };
+#undef MIXED_JOB
 #undef XED_JOB
 
 typedef struct CpAdamReplay {
@@ -88,7 +95,7 @@ static bool cp_adam_run_xed(const uint8_t *list, const uint8_t *params, const ui
     request = g_build_filename(dir, "request.bin", NULL);
     reply = g_build_filename(dir, "result.reply", NULL);
     g_byte_array_append(payload, list, 0x180);
-    g_byte_array_append(payload, params, 0x2640);
+    g_byte_array_append(payload, params, cp_adam_io.parameter_size);
     g_byte_array_append(payload, frame, CP_ADAM_SEMA_FRAME_SIZE);
     fprintf(stderr, "adam-worker: processing %s\n", dir);
     if (!g_file_set_contents(request, (char *)payload->data, payload->len, &error) ||
@@ -168,16 +175,19 @@ static bool cp_adam_sema_launch(void)
         const uint8_t *header = cp_adam_io_at(address, 4);
         uint32_t entries = ldl_le_p(header);
 
-        if (entries < 3 || entries > 17 || !(entries & 1)) {
+        bool mixed = cp_adam_io.parameter_size == 0x2b60;
+        uint32_t eyes = mixed ? entries - 3 : entries;
+
+        if (eyes < 3 || eyes > 17 || !(eyes & 1)) {
             return false;
         }
-        cp_adam.step = JOB_XED + (entries - 3) / 2;
+        cp_adam.step = (mixed ? JOB_MIXED : JOB_XED) + (eyes - 3) / 2;
     }
     job = &cp_adam_jobs[cp_adam.step];
     list = cp_adam_io_at(address, job->bytes);
     params = list;
     if (cp_adam.step >= JOB_XED) {
-        params = cp_adam_io_at(cp_adam_io.eye_params, 0x2640);
+        params = cp_adam_io_at(cp_adam_io.eye_params, cp_adam_io.parameter_size);
         if (!params || ldl_le_p(list + 8) != cp_adam_io.eye_params) {
             return false;
         }
@@ -192,7 +202,16 @@ static bool cp_adam_sema_launch(void)
         return false;
     }
 
-    cp_adam_sha256(cp_adam_nb + job->slot_offset, job->slot_size, graph_sha);
+    if (cp_adam.step >= JOB_MIXED) {
+        g_autoptr(GChecksum) pair = g_checksum_new(G_CHECKSUM_SHA256);
+        gsize n = sizeof(graph_sha);
+
+        g_checksum_update(pair, cp_adam_nb + job->slot_offset, job->slot_size);
+        g_checksum_update(pair, cp_adam_nb + 10988208, 3978368);
+        g_checksum_get_digest(pair, graph_sha, &n);
+    } else {
+        cp_adam_sha256(cp_adam_nb + job->slot_offset, job->slot_size, graph_sha);
+    }
     for (size_t i = 0; i < 32; i++) {
         snprintf(digest + i * 2, 3, "%02x", graph_sha[i]);
     }
@@ -207,7 +226,7 @@ static bool cp_adam_sema_launch(void)
         gsize n = sizeof(list_sha);
 
         g_checksum_update(sum, list, job->bytes);
-        g_checksum_update(sum, params, 0x2640);
+        g_checksum_update(sum, params, cp_adam_io.parameter_size);
         g_checksum_get_digest(sum, list_sha, &n);
     } else {
         cp_adam_sha256(list, job->bytes, list_sha);
@@ -233,8 +252,14 @@ static unsigned cp_adam_reply_size(uint32_t addr)
     if (cp_adam.sema_phase == SEMA_ACK && addr == CP_ADAM_FE_BASE) {
         return 16;
     }
-    if (cp_adam.sema_phase == SEMA_RESULT && addr == cp_adam_jobs[cp_adam.step].result) {
-        return cp_adam_jobs[cp_adam.step].result_size;
+    if (cp_adam.sema_phase == SEMA_RESULT || cp_adam.sema_phase == SEMA_BODY) {
+        const CpAdamJob *job = &cp_adam_jobs[cp_adam.step];
+        uint32_t first = job->result_size - (cp_adam.step >= JOB_MIXED ? 0x260 : 0);
+
+        if (cp_adam.sema_phase == SEMA_BODY) {
+            return addr == job->result + first ? 0x260 : 0;
+        }
+        return addr == job->result ? first : 0;
     }
     if (cp_adam.reply_ready &&
         ((addr == CP_ADAM_FE_BASE && cp_adam.phase != ADAM_WAKE) ||
@@ -246,15 +271,24 @@ static unsigned cp_adam_reply_size(uint32_t addr)
     return 0;
 }
 
+static const uint8_t *cp_adam_result_data(void)
+{
+    size_t offset = cp_adam.sema_phase == SEMA_BODY ?
+                    cp_adam_jobs[cp_adam.step].result_size - 0x260 : 0;
+
+    return cp_adam_current()->result + offset;
+}
+
 /* The scene worker can ask for the mailbox over SSI instead of OSPI. */
 static bool cp_adam_ssi_source(uint32_t addr, uint32_t bytes, uint8_t *dest)
 {
     if (!bytes || cp_adam_reply_size(addr) != bytes ||
-        (cp_adam.sema_phase != SEMA_ACK && cp_adam.sema_phase != SEMA_RESULT)) {
+        (cp_adam.sema_phase != SEMA_ACK && cp_adam.sema_phase != SEMA_RESULT &&
+         cp_adam.sema_phase != SEMA_BODY)) {
         return false;
     }
     memcpy(dest, cp_adam.sema_phase == SEMA_ACK ?
-                 cp_adam_current()->ack : cp_adam_current()->result, bytes);
+                 cp_adam_current()->ack : cp_adam_result_data(), bytes);
     return true;
 }
 
@@ -263,6 +297,10 @@ static void cp_adam_job_read(void)
     if (cp_adam.sema_phase == SEMA_ACK) {
         cp_adam.reply_ready = false;
         cp_adam.sema_phase = cp_adam.step == JOB_EMPTY ? SEMA_FINISHED : SEMA_RESULT;
+        return;
+    }
+    if (cp_adam.step >= JOB_MIXED && cp_adam.sema_phase == SEMA_RESULT) {
+        cp_adam.sema_phase = SEMA_BODY;
         return;
     }
     const CpAdamJob *job = &cp_adam_jobs[cp_adam.step];

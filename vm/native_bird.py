@@ -18,7 +18,6 @@ PARAMETERS = 0x10752900
 RESULT = 0x0fff0000
 LIST_BYTES = 0x180
 PARAMETER_BYTES = 0x2640
-SIDE = 128
 MAX_REGIONS = 8
 JNP_OFFSET = 0x25e0
 RESIZE = native_sema.RESIZE
@@ -104,10 +103,13 @@ class BirdMachine(native_sema.SegmentationMachine):
         if (number == 52 and self.word(RESIZE + 0xd8) & 8 and
                 self.word(CONVERT) & 1 and self.word(CONVERT + 0xa0) & 1):
             destinations = tuple(self.word(CONVERT + offset) for offset in (0x60, 0x68, 0x70))
-            if (self.word(CONVERT + 0x78), self.word(CONVERT + 0x44)) != (0x00800080, SIDE):
+            offset = self.crop_offsets[len(self.stages) // 2]
+            extent, = unpack_from("<I", self.parameters, offset + 0x78)
+            width, height = _pair(extent)
+            if (self.word(CONVERT + 0x78), self.word(CONVERT + 0x44)) != (extent, width):
                 raise ValueError("Unexpected Bird converter padding extent")
             for destination in destinations:
-                self.cpu.mem_write(destination, bytes(SIDE * SIDE))
+                self.cpu.mem_write(destination, bytes(width * height))
             self.fills.append([hex(p) for p in destinations])
             self.put(CONVERT, 0)
             self.put(CONVERT + 0xc, 1)
@@ -129,6 +131,7 @@ class BirdMachine(native_sema.SegmentationMachine):
         offset = self.crop_offsets[index]
         dims, = unpack_from("<I", self.parameters, offset + 0x70)
         w, h = _pair(dims)
+        width, height = _pair(unpack_from("<I", self.parameters, offset + 0x78)[0])
         rgb = unpack_from("<3I", self.parameters, offset + 0x84)
         if stage["irq"] == 141:
             x0, y0 = _pair(unpack_from("<I", self.parameters, offset + 0x98)[0])
@@ -138,8 +141,8 @@ class BirdMachine(native_sema.SegmentationMachine):
             stage["transform_words"] = [f"{value:08x}" for value in self.words(RESIZE + 0x1c0, 9)]
             destination = self.word(RESIZE + 0x110)
             pitch = self.word(RESIZE + 0xb0)
-            if (self.word(RESIZE + 0x100), self.word(RESIZE + 0x9c)) != (
-                    self.source, (h - 1) << 16 | (w - 1)) or pitch < 2 * w:
+            if (self.word(RESIZE + 0x100), self.word(RESIZE + 0x88), self.word(RESIZE + 0x9c)) != (
+                    self.source, 640 * 2, (h - 1) << 16 | (w - 1)) or pitch < 2 * w:
                 raise ValueError("Unexpected Bird resize source, destination or geometry")
             packed = _crop(self.frame, (x0, y0, x1, y1), w, h)
             for row in range(h):
@@ -150,7 +153,7 @@ class BirdMachine(native_sema.SegmentationMachine):
         pitch = self.word(CONVERT + 0x44)
         source, source_pitch = self.word(CONVERT + 0x48), self.word(CONVERT + 0x40)
         if ((self.word(CONVERT + 0x78), self.word(CONVERT + 0x7c)) != (dims, 2) or
-                source_pitch < 2 * w or pitch != SIDE):
+                source_pitch < 2 * w or pitch != width):
             raise ValueError("Unexpected Bird converter geometry")
         delta = destinations[0] - rgb[0]
         dst_y, dst_x = divmod(delta, pitch)
@@ -159,8 +162,8 @@ class BirdMachine(native_sema.SegmentationMachine):
         pad_x, pad_y = unpack_from("<hh", self.parameters, offset + 0x94)
         stage.update(destination_offset=[dst_x, dst_y], descriptor_offset=[pad_x, pad_y],
                      source_pitch=source_pitch, destination_pitch=pitch)
-        if (not (0 <= dst_y and dst_y + h <= SIDE) or
-                dst_x + w > SIDE or destinations != tuple(base + delta for base in rgb)):
+        if (not (0 <= dst_y and dst_y + h <= height) or
+                dst_x + w > width or destinations != tuple(base + delta for base in rgb)):
             raise ValueError("Unexpected Bird converter bindings")
         plane_bytes = w * h
         packed = b"".join(self.cpu.mem_read(source + row * source_pitch, 2 * w) for row in range(h))

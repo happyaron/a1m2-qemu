@@ -23,6 +23,10 @@ def run_list(data, params, frame, graph, execute, stem):
     source = info["source"]
     magic = f'BIRDXED{len(info["graph_ids"])}'.encode("ascii")
     result, report = native_bird.replay(data, params, graph=graph, frame=frame, execute=execute)
+    return save_reply(stem, data, params, frame, graph, source, magic, result, report)
+
+
+def save_reply(stem, data, params, frame, graph, source, magic, result, report):
     packet = sha256(data + params).digest()
     report.update(source=source, packet_sha256=packet.hex())
     stem.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n")
@@ -46,7 +50,7 @@ def render(directory, trace, feed, output, execute):
 
     for source in (0x13000000, 0x13258000):
         params = bytearray(parameters)
-        for i in range(3):
+        for i in range(len(info["graph_ids"])):
             pack_into("<I", params, i * 0xa8 + 0x64, source)
         yield run_list(data, bytes(params), frame, graph, inference, output / f"xed-{source:08x}")
 
@@ -54,10 +58,43 @@ def render(directory, trace, feed, output, execute):
 def request(directory, execute):
     """The virtual device supplies a fixed-size request in its own trace directory."""
     packet = (directory / "request.bin").read_bytes()
-    boundary = native_bird.LIST_BYTES + native_bird.PARAMETER_BYTES
-    graph = bird_host.stock_graph(bird_host.DEV / "nflasha15_unpacked" / bird_host.NAB.lstrip("/"), 7)
-    return run_list(packet[:native_bird.LIST_BYTES], packet[native_bird.LIST_BYTES:boundary],
-                    packet[boundary:], graph, lambda image: execute(graph, image), directory / "result")
+    boundary = len(packet) - sema_frame.LEVEL0_BYTES
+    data, params, frame = packet[:native_bird.LIST_BYTES], packet[native_bird.LIST_BYTES:boundary], packet[boundary:]
+    nab = bird_host.DEV / "nflasha15_unpacked" / bird_host.NAB.lstrip("/")
+    graph = bird_host.stock_graph(nab, 7)
+    if len(params) == 0x2b60:
+        if __package__:
+            from . import native_mixed
+        else:
+            import native_mixed
+        graphs = {7: graph, 8: bird_host.stock_graph(nab, 8)}
+        result, report = native_mixed.replay(
+            data, params, graphs=graphs, frame=frame,
+            execute=lambda slot, image: execute(graphs[slot], image))
+        count = (int.from_bytes(data[:4], "little") - 4) // 2
+        source = hex(int.from_bytes(params[0x64:0x68], "little"))
+        return save_reply(directory / "result", data, params, frame, graph + graphs[8], source,
+                          f"BIRDMIX{count}".encode("ascii"), result, report)
+    return run_list(data, params, frame, graph, lambda image: execute(graph, image), directory / "result")
+
+
+def infer(exe, graph, image, cache):
+    """Share only byte-identical graph inputs within the same paired run."""
+    slot = 7 if len(graph) == bird_host.SLOTS[7]["size"] else 8
+    digest = sha256(image).hexdigest()
+    if cache:
+        target = cache / f"slot{slot}-{sha256(graph).hexdigest()}-{digest}"
+        if target.is_dir():
+            print(f"slot {slot} input={digest} cached", flush=True)
+            return bird_host.read_outputs(target, slot)
+    tensors, warnings = bird_host.execute(exe, slot, graph, image)
+    print(f"slot {slot} input={digest} SRAM overlap warnings={warnings}", flush=True)
+    if cache:
+        cache.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as stage:
+            bird_host.save_outputs(Path(stage), slot, tensors)
+            Path(stage).rename(target)
+    return tensors
 
 
 def main():
@@ -73,9 +110,7 @@ def main():
         exe = sema_host.build_simulator(Path(work))
 
         def run(graph, image):
-            tensors, warnings = bird_host.execute(exe, 7, graph, image)
-            print(f"slot 7 input={sha256(image).hexdigest()} SRAM overlap warnings={warnings}", flush=True)
-            return tensors
+            return infer(exe, graph, image, output.parent / "tensors" if args.request else None)
 
         if args.request:
             request(output, run)

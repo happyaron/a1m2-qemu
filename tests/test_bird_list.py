@@ -46,8 +46,8 @@ class BirdTests(unittest.TestCase):
         self.assertFalse(observe.decode("xed_output", [], unpack("<50I", row))["valid"])
         row[0] = 1
         rec = observe.decode("xed_publish", [0, 0, 3], unpack("<50I", row))
-        self.assertEqual(rec["first"]["left"], dict(score=0.875, x=44.0, y=53.0, visibility=1))
-        self.assertIsNone(observe.decode("xed_publish", [0, 0, 0], [])["first"])
+        self.assertEqual(rec["records"][0]["left"], dict(score=0.875, x=44.0, y=53.0, visibility=1))
+        self.assertEqual(observe.decode("xed_publish", [0, 0, 0], [])["records"], [])
 
     def test_twelve_plane_schedule(self):
         pack_into("<I", self.data, 0, 9)
@@ -60,7 +60,7 @@ class BirdTests(unittest.TestCase):
     def test_published_eye_needs_matching_valid_record(self):
         point = dict(score=1.0, x=320, y=180, visibility=255)
         record = dict(valid=True, target=2, left=point, right=point)
-        samples = dict(xed_output=[record], xed_publish=[dict(count=3, first=record)],
+        samples = dict(xed_output=[record] * 3, xed_publish=[dict(count=3, records=[record] * 3)],
                        bird_invalid=[0], xed_peak_bits=[[1, 0, 1]],
                        bird_left_min=[180], bird_right_min=[180], xed_threshold=[0.89])
         trace = {"cp": {"samples": samples}}
@@ -69,3 +69,23 @@ class BirdTests(unittest.TestCase):
                            ("xed_peak_bits", [[0, 0, 1]])):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 bird_list.require_eye({"cp": {"samples": {**samples, key: value}}})
+
+    def test_mixed_requires_both_copies_at_one_callback(self):
+        digest = "87" * 32
+        fields = [40, 0x23, 0x68ae15, 2, 1, 0, 0, 0x34d86140, 0xfff0000, 0x220,
+                  0x34d8a5e0, 0xfff0220, 0x260, int(digest, 16)]
+        job = observe.decode("adam_job_done", [0, 0x68ae15], fields)
+        trace = {"cp": {"samples": {"adam_job_done": [job]}},
+                 "adam_writes": [dict(bytes=460800, sha256="image"),
+                                 dict(address=hex(bird_list.LIST), sha256="list"),
+                                 dict(address=hex(bird_list.PARAMS), sha256="params")],
+                 "mixed": [f"matched frame=image result={digest}", "ack=1",
+                           f"read bytes=1152 sha256={digest}"]}
+        report = dict(regions=1, frame_sha256="image", list_sha256="list", parameters_sha256="params",
+                      graph_ids=[7, 8], graph_sha256={str(s): observe.SLOTS[s]["sha256"] for s in (7, 8)},
+                      command=bird_list.COMMAND, ack=[*bird_list.COMMAND[:3], 1],
+                      result_sha256=digest, count=2)
+        self.assertEqual(bird_list.require_mixed(trace, report)["count"], 2)
+        job["copies"][1]["bytes"] -= 4
+        with self.assertRaises(ValueError):
+            bird_list.require_mixed(trace, report)

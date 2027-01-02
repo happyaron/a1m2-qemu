@@ -16,7 +16,7 @@
 +    bool request_ready, command_ready, reply_pending, reply_ready;
 +    bool load_consumed, done_level, edge_armed, wake_high, scene_down;
 +    enum { ADAM_LOAD, ADAM_DOWN, ADAM_WAKE } phase;
-+    enum { SEMA_FIRST, SEMA_PENDING, SEMA_ACK, SEMA_RESULT, SEMA_FINISHED, SEMA_USED } sema_phase;
++    enum { SEMA_FIRST, SEMA_PENDING, SEMA_ACK, SEMA_RESULT, SEMA_BODY, SEMA_FINISHED, SEMA_USED } sema_phase;
 +    size_t sema_record, step;
 +    uint32_t read_base, read_count;
 +    unsigned command_received;
@@ -271,8 +271,8 @@
 +        if (cp_adam.read_count + size > len) {
 +            return cp_adam_refuse("reply length", cpaddr, adam, size, false);
 +        }
-+        if (cp_adam.sema_phase == SEMA_RESULT) {
-+            src = cp_adam_current()->result;
++        if (cp_adam.sema_phase == SEMA_RESULT || cp_adam.sema_phase == SEMA_BODY) {
++            src = cp_adam_result_data();
 +        } else if (base == CP_ADAM_RESULT) {
 +            src = cp_adam_fixture->result;
 +        } else if (cp_adam.sema_phase == SEMA_ACK) {
@@ -284,7 +284,7 @@
 +        *data = ldn_le_p(src + cp_adam.read_count, size);
 +        cp_adam.read_count += size;
 +        if (cp_adam.read_count == len) {
-+            if (cp_adam.sema_phase == SEMA_RESULT) {
++            if (cp_adam.sema_phase == SEMA_RESULT || cp_adam.sema_phase == SEMA_BODY) {
 +                cp_adam_job_read();
 +            } else {
 +                fprintf(stderr, "adam-stub: completion read %08x bytes=16\n", base);

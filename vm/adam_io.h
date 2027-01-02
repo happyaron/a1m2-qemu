@@ -10,7 +10,7 @@
 
 static struct {
     uint32_t first, bytes, transfers, sema_source;
-    uint32_t eye_list, eye_params;
+    uint32_t eye_list, eye_params, parameter_size;
     uint8_t empty[12];
     bool empty_written, captured, scene_captured, detector_captured;
     uint8_t frames[2 * 0x258000];
@@ -54,8 +54,9 @@ static void cp_adam_io_flush(void)
     if ((addr == 0x10752600 || addr == 0x10752780) && bytes == 0x180) {
         cp_adam_io.eye_list = addr;
     }
-    if (addr == 0x10752900 && bytes == 0x2640) {
+    if (addr == 0x10752900 && (bytes == 0x2640 || bytes == 0x2b60)) {
         cp_adam_io.eye_params = addr;
+        cp_adam_io.parameter_size = bytes;
     }
     if (cp_adam_io.transfers <= 64 || is_power_of_2(cp_adam_io.transfers)) {
         const uint8_t *src = cp_adam_io_at(addr, bytes);

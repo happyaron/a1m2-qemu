@@ -192,6 +192,7 @@ static void adam_ssi_dma(uint32_t *regs, hwaddr off, uint32_t value)
         uint32_t destination = ch[1];
         bool valid = (bytes == 16 && destination == 0x0131bdc0) ||
                      (bytes == 64 && (destination == 0x0139a780 || destination == 0x0139a7c0)) ||
+                     (bytes == 0x260 && destination == 0x34d8a5e0) ||
                      (bytes >= 0x220 && bytes <= 0xca0 && (bytes - 0xa0) % 0x180 == 0 &&
                       (destination == 0x34d86140 || destination == 0x34d89420));
 

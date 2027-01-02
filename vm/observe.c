@@ -77,9 +77,13 @@ static void on_hit(unsigned cpu, void *data)
         fprintf(logfile, " 0x%" PRIx64, r[i]);
     if (!p->words && p->payload_reg >= 4)
         fprintf(logfile, " 0x%" PRIx64, r[p->payload_reg]);
-    if (p->words && r[p->payload_reg] &&
-        qemu_plugin_read_memory_vaddr(r[p->payload_reg], buf, 4*p->words)) {
-        for (int i = 0; i < p->words; i++) {
+    int words = p->words;
+    if (!ap && p->address == 0x89d8e6 && r[2] <= 8) {
+        words = r[2] * 50;
+    }
+    if (words && r[p->payload_reg] &&
+        qemu_plugin_read_memory_vaddr(r[p->payload_reg], buf, 4 * words)) {
+        for (int i = 0; i < words; i++) {
             uint32_t value;
             memcpy(&value, buf->data + 4*i, 4);
             fprintf(logfile, " 0x%x", value);
@@ -89,6 +93,23 @@ static void on_hit(unsigned cpu, void *data)
         if (!ap && (p->address == 0x153e30 || p->address == 0x153e8c) && p->words == 10) {
             uint32_t job[10];
             memcpy(job, buf->data, sizeof(job));
+            if (job[3] == 2 && job[8] == 0x0fff0000 && job[9] >= 0x220 &&
+                job[9] <= 0xca0 && (job[9] - 0xa0) % 0x180 == 0 &&
+                qemu_plugin_read_memory_vaddr(r[5] + 40, buf, 12)) {
+                uint32_t body[3];
+                g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+
+                memcpy(body, buf->data, sizeof(body));
+                if (body[1] == job[8] + job[9] && body[2] == 0x260 &&
+                    qemu_plugin_read_memory_vaddr(job[7], buf, job[9])) {
+                    g_checksum_update(sum, buf->data, job[9]);
+                    if (qemu_plugin_read_memory_vaddr(body[0], buf, body[2])) {
+                        g_checksum_update(sum, buf->data, body[2]);
+                        fprintf(logfile, " 0x%x 0x%x 0x%x 0x%s", body[0], body[1],
+                                body[2], g_checksum_get_string(sum));
+                    }
+                }
+            }
             if (job[3] == 1 && ((job[8] == 0x10518840 && job[9] == 0x900) ||
                                 (job[8] == 0x104dfcd0 && job[9] == 64) ||
                                 (job[8] == 0x0fff0000 && (job[9] == 0x260 ||

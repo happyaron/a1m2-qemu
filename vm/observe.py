@@ -372,8 +372,8 @@ def decode(event, registers, words):
     if event == "xhd_count":
         return registers[3]
     if event == "xed_publish":
-        return {"count": registers[2], "first": decode("xed_output", registers, words)
-                if registers[2] else None}
+        records = [decode("xed_output", registers, words[i:i + 50]) for i in range(0, len(words), 50)]
+        return {"count": registers[2], "records": records}
     if event == "xed_output" and len(words) == 50:
         data = pack("<50I", *words)
         row = dict(valid=bool(data[0]), target=data[0xa9], part=data[0xaa])
@@ -395,6 +395,9 @@ def decode(event, registers, words):
         row = decode("adam_command_queue", [], words[:10])
         row["status"] = registers[0]
         row["target"] = hex(registers[1])
+        if len(words) == 14:
+            row["copies"] = decode("adam_command_queue", [], words[:13])["copies"]
+            row["result_sha256"] = f"{words[13]:064x}"
         if len(words) == 11:
             row["destination"] = hex(words[7])
             row["result_sha256"] = f"{words[10]:064x}"
@@ -415,7 +418,7 @@ def decode(event, registers, words):
         row = {"id": job, "type": command, "callback": hex(callback)}
         if command in (0, 4):
             row["request"] = [op, addr, size, 0]
-        if command in (0, 8, 12, 13, 0x24) and len(words) >= 7 + 3 * count:
+        if command in (0, 8, 12, 13, 0x23, 0x24) and len(words) >= 7 + 3 * count:
             row["copies"] = [{"cp": hex(words[i]), "adam": hex(words[i + 1]), "bytes": words[i + 2]}
                              for i in range(7, 7 + 3 * count, 3)]
         return row
@@ -738,6 +741,7 @@ def report(directory, run):
                 r"sha256=([0-9a-f]{64})$", log, re.M)]
         result["adam_frame"] = first_adam_frame(result)
         result["adam_spi"] = re.findall(r"^adam-ssi: (.+)$", log, re.M)
+        result["mixed"] = re.findall(r"^adam-mixed: (.+)$", log, re.M)
         result["xed"] = re.findall(r"^adam-xed: (.+)$", log, re.M)
         result["scene"] = re.findall(r"^adam-scene: (.+)$", log, re.M)
         result["sema"] = re.findall(r"^adam-sema: (.+)$", log, re.M)
@@ -1390,6 +1394,8 @@ if __name__ == "__main__":
                       help="Require repeated native L0 delivery without layer errors or a CP stop")
     read.add_argument("--require-bird-command", action="store_true",
                       help="Verify the Bird setting, frame, three slot 7 calls and peak command")
+    read.add_argument("--require-mixed", type=Path, metavar="JSON",
+                      help="Match the eye and body readbacks of a combined job to its worker report")
     read.add_argument("--require-bird-eye", action="store_true",
                       help="Require a valid Bird eye in the first CP publication after --require-xed")
     read.add_argument("--require-xed", type=Path, metavar="JSON",
@@ -1431,6 +1437,8 @@ if __name__ == "__main__":
             require_power_down(trace)
         elif options.require_load:
             require_load(trace)
+        if options.require_mixed and not options.require_xed:
+            parser.error("--require-mixed requires --require-xed")
         if options.require_bird_eye and not options.require_xed:
             parser.error("--require-bird-eye requires --require-xed")
         if (options.require_bird_command or options.require_xed) and not options.require_scene:
@@ -1450,6 +1458,9 @@ if __name__ == "__main__":
                 bird_list.require_delivery(trace, execution)
                 trace["bird"]["cp_result"] = hex(require_destination(
                     trace, execution, 12, "0xfff0000", 0x520))
+                if options.require_mixed:
+                    trace["bird"]["mixed"] = bird_list.require_mixed(
+                        trace, json.loads(options.require_mixed.read_text()))
                 if options.require_bird_eye:
                     trace["bird"]["published"] = bird_list.require_eye(trace)
             if options.require_detector_command:

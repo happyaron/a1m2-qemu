@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from vm import bird_host, bird_replay, native_bird as bird, native_eye_job, native_sema, sema_frame
 
@@ -19,6 +20,20 @@ class NativeBirdTests(unittest.TestCase):
         cls.frame = sema_frame.level0(Path(os.environ["A1M2_BIRD_FEED"]).read_bytes())
         cls.graph = bird_host.stock_graph(bird_host.DEV / "nflasha15_unpacked" /
                                           bird_host.NAB.lstrip("/"), 7)
+
+    def test_cache_requires_identical_graph_and_image(self):
+        outputs = [bytes([0x5a if i == 2 else 0]) * n
+                   for i, n in enumerate(bird_host.OUTPUT_SIZES[7])]
+        with tempfile.TemporaryDirectory(dir=bird_host.ROOT / ".tmp") as work, patch.object(
+                bird_host, "execute", return_value=(outputs, 0)) as execute, patch("builtins.print"):
+            cache = Path(work) / "cache"
+            image = bytes(3 * 128 ** 2)
+            for _ in range(2):
+                self.assertEqual(bird_replay.infer(None, self.graph, image, cache), outputs)
+            self.assertEqual(execute.call_count, 1)
+            bird_replay.infer(None, self.graph, bytes([1]) + image[1:], cache)
+            bird_replay.infer(None, self.graph[:-1] + bytes([self.graph[-1] ^ 1]), image, cache)
+            self.assertEqual(execute.call_count, 3)
 
     def test_empty_command_after_second_scene(self):
         machine = native_sema.SegmentationMachine(b"", True, 0x13000000)

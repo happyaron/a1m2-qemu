@@ -41,6 +41,8 @@ BUFFER_OBJECTS = tuple(adam.MANAGER + 0x1000 + index * 0x48 for index in range(2
 class AdamNetwork:
     """One VIP Lite handle and its native input/output buffer objects."""
 
+    buffer_objects = BUFFER_OBJECTS
+
     def __init__(self, machine):
         self.machine = machine
         self.cpu = cpu = machine.cpu
@@ -100,7 +102,7 @@ class AdamNetwork:
             values = properties[r2]
             cpu.mem_write(r3, pack(f"<{len(values)}I", *values))
         elif address == VIP_ALLOCATE and r0 == 0x48:
-            pointer = next(buffer for buffer in BUFFER_OBJECTS if buffer not in self.allocations)
+            pointer = next(buffer for buffer in self.buffer_objects if buffer not in self.allocations)
             self.allocations.add(pointer)
             cpu.mem_write(pointer, bytes(r0))
             self.machine.put(r1, pointer)
