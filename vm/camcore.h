@@ -131,7 +131,7 @@ static void cp_camcore_frame(void)
         cp_camcore_take(&cp_sgc1->r[iif[i] / 4]);
     }
     for (unsigned i = 0; i < ARRAY_SIZE(cp_cam_aux); i++) {
-        if (!cp_cam_aux[i].regs) {
+        if (!cp_cam_aux[i].regs || (cp_frame_board->prc && cp_cam_aux[i].base == 0xf35a1000)) {
             continue;
         }
         for (unsigned j = 0; cp_cam_aux[i].offsets[j]; j++) {

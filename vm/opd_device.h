@@ -22,11 +22,9 @@ static struct {
     uint8_t records[99 * 12];
 } cp_opd;
 
-/* SA uses word addresses. Restrict the two translated windows to CP
- * RAM. The firmware's other aliases may identify device registers. */
-static bool cp_opd_ram(uint32_t word, size_t size, hwaddr *pa)
+/* Resolve only complete, directly writable regions in CP RAM. */
+static bool cp_frame_ram(hwaddr addr, size_t size, hwaddr *pa)
 {
-    hwaddr addr = (hwaddr)word << 2;
     hwaddr offset, len = size;
     MemoryRegion *mr;
 
@@ -44,6 +42,11 @@ static bool cp_opd_ram(uint32_t word, size_t size, hwaddr *pa)
     }
     *pa = addr;
     return true;
+}
+
+static bool cp_opd_ram(uint32_t word, size_t size, hwaddr *pa)
+{
+    return cp_frame_ram((hwaddr)word << 2, size, pa);
 }
 
 static void cp_opd_complete(void *opaque)

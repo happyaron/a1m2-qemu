@@ -583,6 +583,7 @@ def report(directory, run):
         log = (run / "cp/qemu.out").read_text(errors="replace")
         result["dfs_clock"] = "cp-dfs-clock=on" in cmd
         result["camcore"] = "cp-camcore=on" in cmd
+        result["prc"] = "cp-prc=on" in cmd
         result["cp_exception"] = cp_exception(run)
         result["cp_link_errors"] = re.findall(r"^a6700-cp-link: ERROR: (.*)$", log, re.M)
         result["loader1_writes"] = [
@@ -593,6 +594,10 @@ def report(directory, run):
         result["opd_completions"] = opd_completions(log)
         result["opd_reads"] = opd_reads(result["opd_completions"],
                                         result["cp"]["samples"].get("opd_grid_decode", []))
+        result["prc_completions"] = [
+            {"completed": int(n), "sequence": int(seq), "base": base}
+            for n, seq, base in re.findall(
+                r"^cp-prc: completed=(\d+) sequence=(\d+) base=(0x[0-9a-f]+)$", log, re.M)]
         if "cp-frame-events=" in cmd:
             result["frame_events"] = {
                 "initial_mask": int(re.search(r"cp-frame-events=(\d+)", cmd)[1]),
