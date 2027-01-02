@@ -102,6 +102,16 @@ def configure_frame_clock(qtest):
 
 @unittest.skipUnless(QEMU.is_file(), "QEMU has not been built")
 class FrameDeviceTests(unittest.TestCase):
+    def test_shooting_transfer_has_ram_in_second_loader_window(self):
+        scratch = Path(__file__).resolve().parents[1] / ".tmp"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            with QTest(directory, "cp-loader=on") as qtest:
+                dest = 0xfe98a000
+                chunk = bytes(range(256)) * 15
+                qtest.write(dest, chunk)
+                self.assertEqual(qtest.read(dest, len(chunk)), chunk)
+
     def test_scu_mode_changes_only_on_go(self):
         status, go, request, mode = 0xf1388f48, 0xf1388f50, 0xf1388f54, 0xf1388f58
         scratch = Path(__file__).resolve().parents[1] / ".tmp"

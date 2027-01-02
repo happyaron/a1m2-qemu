@@ -68,11 +68,13 @@
                      "list form 0x300 (not half-executed)",
 --- a/hw/arm/sony-a7m4-cp.c
 +++ b/hw/arm/sony-a7m4-cp.c
-@@ -346,6 +346,23 @@
+@@ -346,6 +346,28 @@
      return cp_link_send(l, CP_LINK_F_READ_REQ, body, sizeof(body));
  }
  
 +/* ILCE-1M2 tomco.txt maps 0x33000000..0x7fffffff as DRAM.
++ * The stock camera also sends data to cp.loader1 (0xfe98a000).
++ * This window is backed by RAM only when cp-loader is enabled.
 + * Accept only spans backed by a single RAM region in the actual machine.
 + */
 +static bool a7m4_cp_gen_ram(uint64_t pa, uint32_t len, bool write)
@@ -80,19 +82,22 @@
 +    hwaddr xaddr, avail = len;
 +    MemoryRegion *mr;
 +
-+    if (pa >= 0x80000000ULL || len > 0x80000000ULL - pa) {
++    if (!cp_range_inside(pa, len, 0, 0x80000000ULL) &&
++        !(write && cp_range_inside(pa, len, cp_loader_ram[1].base,
++                                   cp_loader_ram[1].size))) {
 +        return false;
 +    }
 +    RCU_READ_LOCK_GUARD();
 +    mr = address_space_translate(&address_space_memory, pa, &xaddr,
 +                                 &avail, write, MEMTXATTRS_UNSPECIFIED);
-+    return memory_region_is_ram(mr) && avail >= len;
++    return avail >= len && memory_region_is_ram(mr) &&
++           memory_access_is_direct(mr, write, MEMTXATTRS_UNSPECIFIED);
 +}
 +
  static bool a7m4_cp_gen_issue(CpDmac *s, unsigned bank, uint32_t q, uint64_t llp)
  {
      CpLinkChardev *l = s->link;
-@@ -354,15 +371,22 @@
+@@ -354,15 +376,22 @@
      unsigned n, i;
  
      a7m4_cp_gen.issues[bank]++;
@@ -124,7 +129,7 @@
          }
      }
      if (n == 0 || n == A7M4_CP_GEN_LIST_MAX) {
-@@ -392,7 +416,7 @@
+@@ -392,7 +421,7 @@
              A7m4CpGenPull *pull;
  
              if (i != n - 1 || q >= A7M4_CP_GEN_PULL_MAX || a7m4_cp_gen.pulls[q].used ||
@@ -133,7 +138,7 @@
                  a7m4_cp_gen_finish(s, bank, q, false, "remote src: not the last entry, "
                                     "busy, bad dst or link down");
                  return false;
-@@ -411,7 +435,7 @@
+@@ -411,7 +440,7 @@
              }
              return true;
          }
@@ -142,7 +147,7 @@
              a7m4_cp_gen_finish(s, bank, q, false, "local src outside CP DRAM");
              return false;
          }
-@@ -492,7 +516,7 @@
+@@ -492,7 +521,7 @@
  
      stl_le_p(body + 0, id);
      if (len == 0 || len > CP_LINK_MAX_PAYLOAD - CP_LINK_READ_RESP_HDR ||
@@ -151,7 +156,7 @@
          address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
                             data, len) != MEMTX_OK) {
          stw_le_p(body + 4, 1);
-@@ -518,7 +542,7 @@
+@@ -518,7 +547,7 @@
      unsigned i;
  
      for (i = 0; i < n; i++) {
@@ -160,3 +165,18 @@
              cp_link_failf(l, "generic WRITE CP_DRAM PA 0x%" PRIx64 " len %u "
                            "is outside CP DRAM", pa[i], len[i]);
              return false;
+@@ -532,6 +561,14 @@
+                           "failed (not RAM? cp-dram-window off?)", pa[i], len[i]);
+             return false;
+         }
++        if (pa[i] >= cp_loader_ram[1].base) {
++            static unsigned writes;
++
++            if (++writes <= 4 || is_power_of_2(writes)) {
++                error_printf("cp-loader1: write=%u address=0x%" PRIx64 " bytes=%u\n",
++                             writes, pa[i], len[i]);
++            }
++        }
+         data += len[i];
+     }
+     smp_wmb();
