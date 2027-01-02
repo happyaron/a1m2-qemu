@@ -54,6 +54,23 @@ class CameraProbeTests(unittest.TestCase):
         self.assertEqual(result["sensor_writers"]["idt_sync_write"]["0x44"]["widths"], [1])
         self.assertEqual(list(result["ec_writers"]), ["ec_sequence_write"])
 
+    def test_dfs_command_state_and_branch_are_separate(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as work:
+            log = Path(work) / "cp.log"
+            log.write_text(
+                "# probe dfs_continue\n"
+                "1 0 dfs_command 1 0x4fc8d6 0 2 0 0\n"
+                "2 0 dfs_state_write 1 0x4fcf0a 1 0x4fcf0a 0 4\n"
+                "3 0 dfs_state 1 0xbb3fc0 0 1 0 0\n"
+                "4 0 dfs_check 1 0x5143a8 0 1 0 0\n"
+                "5 0 dfs_early_return 1 0x514fb2 0 0 0 0\n")
+            result = observe.events(log)
+        self.assertEqual(result["samples"], {"dfs_command": [2], "dfs_state": [1],
+                                             "dfs_check": [0]})
+        self.assertEqual(result["sensor_writers"]["dfs_state_write"]["0x4fcf0a"]["values"], [1])
+        self.assertEqual(result["hits"]["dfs_early_return"], 1)
+        self.assertEqual(result["hits"]["dfs_continue"], 0)
+
     def test_receiver_and_source_addresses_remain_distinct(self):
         self.assertEqual(observe.decode("opd_output", [9, 0, 0x100, 0], []),
                          {"channel": 0, "address": "0x100"})

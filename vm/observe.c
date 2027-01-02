@@ -98,6 +98,7 @@ static void ec_input(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, un
         const char *event;
         unsigned hits, last_pc, last_lr, last_value;
     } watch[] = {
+        {0x1225d5c, "dfs_state_write"},
         {0x1616f02, "cam_step_request_write"}, {0x1616f06, "cam_step_enable_write"},
         {0x19500bc, "idt_sync_write"}, {0x14f70f0, "opd_index_write"},
         /* SyncOpdController tails. Only stores from the CP are visible here. */
@@ -154,6 +155,7 @@ static void ec_store(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, vo
 {
     /* Include stores up to 16 bytes wide that start below each field. */
     if ((addr >= 0x1f149ec && addr <= 0x1f1aa1e) ||
+        (addr >= 0x1225d4d && addr <= 0x1225d5c) ||
         (addr >= 0x1616ef3 && addr <= 0x1616f06) ||
         (addr >= 0x19500ad && addr <= 0x19500bc) ||
         (addr >= 0x14f70e1 && addr <= 0x14f70f0) ||

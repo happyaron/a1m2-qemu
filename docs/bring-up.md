@@ -33,7 +33,7 @@ The [observer](../vm/observe.c) reads guest execution and memory. The device mod
 
 [COMPUTED] At step 39 of 40, wait mask `0x897f` selected nine channels. Eight matched. Exposure on channel 2 still reported `0x326` for request `0x307`. Both OPD result buffers had zero metadata and status `0x08`. The sequence and validity bytes remained zero. Neither frame input nor bird-eye submission appeared in the observed interval.
 
-[INFERRED, medium confidence] A useful next trace would follow the camera-step enable, IDT parameter update and OPD result delivery in that order. The last sample showed IDT state 1. The synchronous routine dispatches in states 2 and 3. The hardware event responsible for the missing transition is unknown. Keep these flags guest-controlled so that a completed transition remains meaningful.
+[COMPUTED] The [stock frame-feed experiment](frame-feed.md#dfs-readiness-check) confirmed ongoing source ticks in Movie P. The two-frame capture callback repeatedly took an early return while DFS was in state 1. It needs state 2 to continue at that branch. Check `dfs_command`, `dfs_state`, `dfs_check` and `dfs_continue` before interpreting missing IDT updates. The camera-step enable belongs to an adjustment path and is insufficient evidence of preview readiness.
 
 ## Adapting this to another body
 

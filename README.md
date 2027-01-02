@@ -2,7 +2,7 @@
 
 A Linux lab for the ILCE-1M2 4.00 application processor (AP) and camera processor (CP). Boot a disposable camera, inspect the UI, trace dictionary registration and replay bird detection on your own images. The repository contains source code, emulator patches, tests and research notes. Bring your own unpacked firmware.
 
-**Current limit** — The paired guest reaches the UI and can register the neural networks with a modeled Adam peripheral. Native live bird-eye AF remains unverified. The RGB experiment uses a separate guest client and a host OpenVX simulator. It cannot measure physical camera frame rate, tracking or lens performance.
+**Current limit** — The paired guest reaches the UI and can register the neural networks with a modeled Adam peripheral. The [sensor source](docs/frame-feed.md) runs in Movie P. The camera processor returns early at a DFS readiness check, so native live bird-eye AF remains unverified. The RGB experiment uses a separate guest client and a host OpenVX simulator. It cannot measure physical camera frame rate, tracking or lens performance.
 
 | Goal | Start here |
 | --- | --- |

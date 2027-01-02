@@ -119,6 +119,9 @@ CP = {
     "capcon_handler": (0x4fdaaa, 1, 7),
     "ee_stage": (0x4fc5d0,), "ee_dispatch": (0x4fc604,),
     "ee_stage_done": (0xbb4148,), "ee_complete": (0x4ff688,),
+    "dfs_command": (0x4fc8d6,), "dfs_set_fixed": (0x4fc962,),
+    "dfs_state": (0xbb3fc0,), "dfs_check": (0x5143a8,),
+    "dfs_early_return": (0x514fb2,), "dfs_continue": (0x5143ae,),
     "ec_prepare": (0x9348d4,), "ec_latch": (0x934e28,),
     "ec_vd1": (0x9349dc,), "ec_vd2": (0x934ab0,), "ec_post": (0x934b96,),
     "ec_hs": (0x934bf4,), "ec_drive": (0x3391f0,),
@@ -170,6 +173,7 @@ CP = {
     "vd2_acquire2": (0x5145c8,), "vd2_acquire21": (0x51464c,),
     "vd2_retry": (0x513f86,), "vd2_ready": (0x51432c,),
     "vd2_clear_idt": (0x514354,), "vd2_acquire3": (0x514c40,),
+    "vd2_configured": (0x514c52,), "vd2_setup": (0x514394,),
     "vd2_idt_enabled": (0x51480a,), "vd2_idt_deferred": (0x51483c,),
     "vd2_idt_direct": (0x514846,),
     "hs_drive": (0x509d50,), "hs_first": (0x509d9a,), "hs_second": (0x509dec,),
@@ -308,10 +312,14 @@ def decode(event, registers, words):
         if len(words) == 13:
             result["callback"] = hex(words[12])
         return result
+    if event in ("dfs_command", "dfs_state"):
+        return registers[1]
+    if event == "dfs_check":
+        return registers[0]
     if event == "capture_mode_word":
         return hex(registers[1])
     if event.startswith("vd2_") and event not in (
-            "vd2_entry", "vd2_clear_idt", "vd2_idt_deferred", "vd2_idt_direct"):
+            "vd2_entry", "vd2_setup", "vd2_clear_idt", "vd2_idt_deferred", "vd2_idt_direct"):
         return registers[0]
     if event in ("capture_busy", "capture_enabled"):
         return registers[1]
@@ -447,7 +455,7 @@ def events(path):
             handshake.append(event)
         counts[event] = max(counts.get(event, 0), int(number))
         values = [int(value, 16) for value in raw]
-        if (event.startswith(("ec_", "opd_", "cam_step_", "idt_"))
+        if (event.startswith(("ec_", "opd_", "cam_step_", "idt_", "dfs_"))
                 and event.endswith("_write") and event != "ec_state_write"):
             value, pc, lr, size = values
             writers = ec_writers if event.startswith("ec_") else sensor_writers
@@ -805,6 +813,7 @@ def live_preview(run, require_running_feed=False):
             "lens_power_retries": unpack_from("<I", read(0x18ed7d8, 1))[0],
             "idt_init": idt, "idt_header": hex(version),
             "idt_sync_state": unpack_from("<I", read(0x19500bc, 1))[0],
+            "dfs_state": unpack_from("<I", read(0x1225d5c, 1))[0],
             "cam_step_enable": read(0x1616f04, 1)[2],
             "idt_resources": {k: read(0x1938cb0 + i * 64, 2)[5] for k, i in rows.items()},
             "capture_queue": capture_sample(read),

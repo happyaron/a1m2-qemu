@@ -82,3 +82,28 @@ The delay, paired completion, brightness scaling and secondary metric are assump
 ## Capture selection
 
 The vertical task supplies a descriptor to its enqueue routine at `0x5294e0`. A null argument skips the enqueue. Compare `capture_mode_word` and `capture_handler` from the selector with `capture_descriptor` and `capture_enqueue`. The preview command also samples the current descriptor callback, enable, countdown and inhibit flags under `capture_queue`. A selected callback is evidence of scheduling only. Follow it through `idt_update` and `opd_submit` before attributing an empty result to the measurement device.
+
+## Stock 4.00 results in Movie P
+
+[COMPUTED] All three runs used the stock 17-network profile, an empty mount, the IDT preload and the SA register bank. The two feed runs used the default moving square. All ended at preview index 39 with channel 2 alone pending. Exposure requested `0x307` and reported `0x326`. The counts below cover sessions of different lengths and cannot measure frame rate.
+
+| Run | IIF acknowledgments | Live source sample | IDT updates | OPD submissions | Recognition inputs |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Mask 3, source off | 1,855 | Disabled | 0 | 0 | 0 |
+| Mask 3, source on | 1,634 | 2,130 → 2,132 | 0 | 0 | 0 |
+| Mask 7, source on | 1,623 | 1,855 → 1,857 | 0 | 0 | 0 |
+
+The two-frame callback at `0x513b64` ran 1,532 times in the mask 3 feed test. The IIF control words changed from `1, 1, 1` at startup to `0x50, 0x10, 1` in Movie P. A test that only checks the first two hashes would miss a source that stopped at this transition.
+
+### DFS readiness check
+
+[COMPUTED] A repeat with mask 7 and additional probes observed both AF-ON and half-press interrupts. The callback ran 742 times. It reached the check at `0x5143a8` 245 times. Every visit branched to the early return at `0x514fb2`. None continued at `0x5143ae`. This branch precedes the FDT update and the later IDT work. In the same run the IDT synchronizer ran 245 times and never dispatched.
+
+| Evidence in the CP report | Meaning |
+| --- | --- |
+| `dfs_command` sampled only 1 | The dispatcher at `0x4fc8d6` received one command. Its table maps 4 to the fixed-mode handler at `0x4fc962`. |
+| `sensor_writers.dfs_state_write` | The CP wrote 0 at `0x4fc8f4` and 1 at `0x4fcf0a` to the low byte of the state word at `0x01225d5c`. |
+| `dfs_state`, `dfs_check` | The helper at `0xbb3fb4` compares this word with 2. Samples showed state 1 and a false result. |
+| `dfs_set_fixed`, `dfs_continue` | Both counts were zero. The fixed-mode handler contains a store of 2 at `0x4fc984`. |
+
+[INFERRED, medium confidence] Trace the producer of the fixed-mode notification and the corresponding acknowledgment across the AP, CP and power management device. The immediate branch is established. The reason the notification was absent is unresolved. The earlier exposure wait may also affect command scheduling. Preserve the guest's own state changes and verify the continuation before expecting a measurement. Only the firmware-free QEMU test driver has requested the synthetic grid so far. Native bird-eye AF remains unverified.
