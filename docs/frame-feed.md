@@ -221,4 +221,54 @@ Use the `--adam --trace` profile and the report command above. The observer offe
 
 [COMPUTED] The CP uses OctalSPI for the frame and list writes. It then uses SSI0 at `0xf101c000` to deliver the execute command. The [SSI model](../vm/adam_ssi.h) handles three P0.7 requests and corresponding GPIO4 interrupts at INTID `0x124`. DMA channel 9 stages 16 bytes at `0xf6001800`. Channel 3 transfers them to the SSI FIFO. The CP receives INTIDs `0x183` and `0x17d`, reads a 16-byte bus receipt and strobes P0.6. The emulated ready delay is 20 µs. The register model covers this observed command path only.
 
-The command is `[0, 0x104dfe00, 0x550, 0]`. The seven separately aligned parameter transfers span `0x63c` bytes. The observer checks each written span against the private `adam-list.bin` in the trace directory. Treat that file as private firmware-derived material. The model leaves the command pending and supplies no graph result or completion interrupt. See the [standalone replay](recognition.md#replay-the-first-segmentation-command) for the next observable step.
+The command is `[0, 0x104dfe00, 0x550, 0]`. The seven separately aligned parameter transfers span `0x63c` bytes. The observer checks each written span against the private `adam-list.bin` in the trace directory. Treat that file as private firmware-derived material. The default model leaves the command pending. Use the optional replay below to supply a result from the original compiled network.
+
+## Replay the first frame
+
+Use the [6.4.14 host backend](recognition.md#host-execution-check) and the paired stock configuration above. This is a capture and replay test. The host runs inference outside QEMU so its wall time does not expire the CP's driver timeout. Use a single RGB24 frame to keep the input stable between boots. The two-frame `--require-feed` and `--require-opd-stream` checks belong to the moving-input experiment.
+
+1. Create the input with `python3 -B vm/frame_source.py private/one.rgb --image "$photo"`. Capture the first Adam command as above with `--feed private/one.rgb`. After stopping, save a report with `--require-adam-command`. Set `first_trace` to its trace directory.
+2. Run the first list through the native Adam workers and the host simulator. The reply file must be new. It contains data derived from your frame and firmware.
+
+```sh
+python3 -B vm/native_sema.py private/first-report.json "$first_trace/adam-list.bin" \
+  --feed private/one.rgb --reply private/seg.reply > private/seg.json
+vm/session.sh --adam --trace start --frame-events 3 --front-lens-off --idt --idt-sa \
+  --dfs-clock --camcore --prc --sema-reply private/seg.reply --feed private/one.rgb
+```
+
+3. Enter Movie P as before, then stop the VM. Use the new trace and run paths below. The segmentation check requires the CP's successful result callback, the hash of all 2,304 bytes in **CP memory**, the frame ID, destination and 64 × 36 geometry, and the firmware's valid flag. This run also captures the next list.
+
+```sh
+python3 -B vm/observe.py report "$trace_dir" --run "$run_dir" \
+  --require-sema private/seg.json > private/second-report.json
+python3 -B vm/native_scene.py private/second-report.json "$trace_dir/next-list.bin" \
+  --feed private/one.rgb --reply private/scene.reply > private/scene.json
+cat private/seg.reply private/scene.reply > private/frame.reply
+```
+
+4. Repeat the paired run with `--sema-reply private/frame.reply`. After stopping, use its new directories with `vm/observe.py report` and both `--require-sema private/seg.json` and `--require-scene private/scene.json`. The scene check compares the 64-byte CP destination against the result of [graph 4 replay](../vm/native_scene.py).
+
+The CP rotates the first frame between Adam addresses `0x13000000` and `0x13258000`. A different source pointer changes the list digest. If the QEMU log says `no matching replay`, save that run's report with `--require-adam-command` and replay the newly captured list. Concatenate the complete reply records for both banks, and pass the JSON for the selected bank to each check. The device requires a matching graph, list, frame, command, acknowledgment and result digest. It serves one segmentation job and one scene job in that order. After the scene read, the CP repeats the standby and wake exchange. The device accepts the same power command and parameter digest, pulses the completion line and captures the next list. It withholds the detector completion.
+
+[COMPUTED] With a local bird photograph, graph 5 produced 17,457 nonzero bytes out of 57,600. The compact plane contained 697 nonzero labels. The CP's queued type 13 read reached the callback in driver state `0x24`. The callback's destination hash matched the isolated result. The CP passed the same pointer to the publication path and reported a valid mask at `0xa64e1a`.
+
+[COMPUTED] The next command returned through SSI0. DMA3 received the 16-byte acknowledgment and 64-byte result via the FIFO at `0xf101c060`. DMA9 moved both through scratch at `0xf6001800` into the CP. At driver state `0x23`, the callback saw the expected 64 bytes at `0x0139a780`. The 13 scores in tensor order were `62 0 2 0 0 2 106 243 241 0 0 0 0`. These values describe one frame. Neither test establishes eye coordinates or AF performance.
+
+[COMPUTED] The paired test used `--frame-events 3` to leave the optional CamOutV interrupt disabled. With mask 7, some runs reached Adam while two aborted at CP `0x47021e` before the first frame transfer. The cause of that intermittent startup failure is unknown.
+
+## Check the next launch
+
+After the combined run, use the graph reports corresponding to the bank in the new trace. Keep the report outside the source tree or in the ignored private run directory.
+
+```sh
+python3 -B vm/observe.py report "$trace_dir" --run "$run_dir" \
+  --require-sema private/seg.json --require-scene private/scene.json \
+  --require-detector-command > "$trace_dir/verified.json"
+python3 -B vm/native_detector.py "$trace_dir/verified.json" \
+  "$trace_dir/detector-list.bin" --feed private/one.rgb > private/graph18.json
+```
+
+[COMPUTED] The CP returned success from the second standby request and issued another wake. The [check](../vm/detector_list.py) matches the next 460,800-byte upload to the latest PRC write, checks both copy callbacks and compares the private 10,336-byte list to the bus digest. The CP sent `[0, 0x10550c00, 0x74, 0]`. The length covers the count and fourteen 8-byte entries. The parameters follow that header in Adam memory. A successful bus receipt and launch can be followed by a timeout because the device has no reply for this list.
+
+For the optional integration tests, set `A1M2_DETECTOR_TRACE` to the directory containing `verified.json` and `detector-list.bin`, and `A1M2_DETECTOR_FEED` to the original RGB24 file. The tests exercise the native control path with synthetic output planes. The [standalone command](recognition.md#second-frame-and-peak-processing) above runs the compiled graph.

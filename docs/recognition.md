@@ -94,26 +94,56 @@ python3 -B vm/native_sema.py "$A1M2_ADAM_REPORT" "$A1M2_ADAM_LIST"
 python3 -B -m unittest discover -s integration -p test_native_sema.py
 ```
 
-[COMPUTED] The [replay](../vm/native_sema.py) verifies the seven writes and graph 5 digest, registers that graph through the native controller and submits the captured command to the Adam HIF task. The original scheduler programs two image devices. The replay supplies IRQ 141 once and IRQ 140 twice, letting the firmware ISRs release the waiting task. The probe stops on entry to `vip_run_network` before supplying any VIP return code.
+[COMPUTED] The [replay](../vm/native_sema.py) verifies the seven writes and graph 5 digest, registers that graph through the native controller and submits the captured command to the Adam HIF task. The original scheduler programs two image devices. The replay supplies IRQ 141 once and IRQ 140 twice, letting the firmware ISRs release the waiting task. With no frame argument the probe stops on entry to `vip_run_network` before supplying any VIP return code.
 
 | Stage | Observed register or buffer layout |
 | --- | --- |
-| First image operation | Adam frame at `0x13000000`, input pitch 1,280 bytes, scratch at `0x1051a340`, output pitch 640 |
+| First image operation | Adam frame at `0x13000000` or `0x13258000`, input pitch 1,280 bytes, scratch at `0x1051a340`, output pitch 640 |
 | Mode 2 | 320 × 180, three planes starting at `0x104e0440`, `0x104ee540`, `0x104fc640` |
 | Mode 3 | 320 × 60, three contiguous destinations starting at `0x1050a740` |
 | Graph 5 | Inputs of 172,800 and 57,600 bytes. Output shares the second input at `0x1050a740` |
-| Queued postprocessing | Compact 64 × 36 result requested at `0x10518840`, length `0x900` |
-
-The replay establishes control flow and buffer selection. The pixel operations, initial mask values and compact result calculation remain unverified. No pixels or results are sent back to the paired VM.
+| Mode 1 | All three sources alias the completed mask. The packed destination starts at `0x1051b540` |
+| Second resize | Packed 320 × 180 to 64 × 36 at `0x1051a340` |
+| Final mode 2 | Three planes at `0x10518840`, `0x10519140` and `0x10519a40`. The CP requests the first 2,304 bytes |
 
 ### Host execution check
 
-The [host runner](../vm/run_sample.c) binds one raw file per input in NBG order. Use the [6.4.8 host setup](rgb.md) for these tests. The explicit execution check uses synthetic zeros and is separate from the firmware replay.
+The [host runner](../vm/run_sample.c) imports the original compiled network. The [segmentation backend](../vm/sema_host.py) checks the entire 2,546,112-byte slot against the stock SHA-256 in [prepare.py](../vm/prepare.py), including its SRAM declaration. It requires the 6.4.14 Linux x86-64 libraries from the [pinned SDK revision](../NOTICE.md) with the matching headers. This backend queries the imported kernel directly. Only the 6.4.8 [RGB replay](rgb.md) needs the external NBG parser. Set `TIM_VX_SEMA_SDK` to that build's `prebuilt-sdk/x86_64_linux` directory.
+
+[COMPUTED] For target `VIP9000NANODI_PID0XD4`, 6.4.8 reported only `0xfff00` bytes of AXI SRAM and rejected the stock graph. The 6.4.14 build supplies `0x100000` bytes and passes `vxVerifyGraph`. Its file importer leaves the process in source-graph mode and the first tensor processor command crashes there. After verification the runner sets the exported internal simulator flag `_VXState::m_nbg` for the lifetime of the single graph process. This relies on an undocumented ABI, so the build checks both library digests. No graph, SDK or firmware file is modified. The test below checks a complete output hash on the first moving-square frame. It takes about a minute here.
 
 ```sh
-python3 -B -m unittest discover -s integration -p test_sema_graph.py
-A1M2_RUN_SEMA_GRAPH=1 VIV_VX_DEBUG_LEVEL=4 python3 -B -m unittest discover -s integration \
-  -p test_sema_graph.py -k two_input_segmentation_execution
+A1M2_RUN_SEMA_GRAPH=1 python3 -B -m unittest discover -s integration \
+  -p test_sema_graph.py -k unchanged_graph_on_synthetic_prc_frame
+python3 -B vm/native_sema.py "$A1M2_ADAM_REPORT" "$A1M2_ADAM_LIST" \
+  --feed private/frames.rgb --reply private/first.reply > private/first.json
 ```
 
-[COMPUTED] On the tested `VIP9000NANODI_PID0XD4` simulator the stock eye graph runs. Graph 5 binds both inputs and one output, then fails `vxVerifyGraph` with status −1. The SDK reports a requirement of `0x100000` bytes of AXI SRAM and a usable context of `0xfff00`, a 256-byte shortfall. Raising `NN_EXT_AXI_SRAM_SIZE` above that capacity did not increase the reported context. This observation applies to the host SDK. It does not measure the camera's available SRAM.
+`--feed` reconstructs the PRC level-0 plane and requires a SHA-256 match to the captured 460,800-byte DMA. To reuse that exact command list with a different input, replace `--feed` with `--frame` and supply one 640 × 480 RGB24 frame. The report identifies whether the selected frame matched the capture. Keep all replies and captures private.
+
+[INFERRED] The [pixel model](../vm/sema_pixels.py) assumes a 2 × 2 box reduction, rounded Q11 conversion, a zero initial mask, neutral chroma for the three aliased labels and center sampling of 5 × 5 blocks. Hardware filtering, rounding and temporal feedback remain unverified. The camera's native Adam workers run on an emulated ARM CPU. The compiled network runs in the host simulator. This arrangement cannot establish the camera's physical accelerator selection, fallback behavior or throughput.
+
+### Second command
+
+[COMPUTED] After the segmentation read, the CP sends `[0, 0x10496000, 0x4d0, 0]`. Its list has two operations. The first programs the resize and converter for a 224 × 224 planar image at `0x104bb0d0`. The second selects stock slot 4. The simulator writes thirteen unsigned bytes. The native command uses a 64-byte output allocation at `0x104dfcd0`. The remaining 51 bytes retain their initial value of zero in this model. The worker cleans its mailbox and drives a rising GPIO edge.
+
+The [scene replay](../vm/native_scene.py) checks the 1,232-byte list against the queued DMA and the frame against the recorded transfer. It uses an area average for the resize and the same Q11 color conversion as segmentation. The scores are reported in tensor order. Their class names and any connection to eye localization remain unverified. See the [paired frame procedure](frame-feed.md#replay-the-first-frame) for capture and readback.
+
+### Second frame and peak processing
+
+Use the [paired capture](frame-feed.md#check-the-next-launch) to run [native_detector.py](../vm/native_detector.py). It verifies the stock slot 18 and 14 spans against the load request and local dictionary before replay. The CP submitted one slot 18 descriptor and eight slot 14 crop descriptors. Only slot 18 has executed in this experiment.
+
+[COMPUTED] Slot 18 uses NBG version `0x10016`. The external parser accepts through `0x10014`. The pinned 6.4.14 OpenVX importer accepts the original file. Its metadata API reports one 416 × 288 × 3 input and twelve outputs on a 52 × 36 grid. The native Adam worker programs a resize and planar conversion. The same area averaging and Q11 assumptions used for the scene graph apply here.
+
+[COMPUTED] On the bird photograph, the simulator produced byte-identical tensors across repeated runs. It also issued 22 SRAM overlap warnings. The report records the count under `sram_overlap_warnings`. Hardware equivalence is unknown.
+
+| Observed Adam JNP setting | Value in this replay |
+| --- | --- |
+| Mode at `0x0300301c` | `0x131000` |
+| Grid, plane count and stride | 52 × 36, 20 planes, 1,872 bytes |
+| Primary source at `0x0ff73a80` | Output 2 followed by 11 and 1, checked byte for byte |
+| Secondary source at `0x0ffba800` | Output 5, 36 planes |
+| Four bytes at `0x03003028` | 139, 44, 22, 174 |
+| Scratch pointer | `0x0ffccc80` |
+
+The CPU is waiting for the peak-processing device. The replay stops with `stopped_at=jnp_start` and a null acknowledgment. The threshold comparisons, peak grouping and result packing for this mode remain open. The [XED experiment](../vm/native_jnp.py) models different 32 × 32 inputs. Its single-maximum rule has no validation for this mode. Running a bird photograph through this list does not establish selection of bird body and eye slots 8 and 7.

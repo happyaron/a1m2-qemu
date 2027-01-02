@@ -2,7 +2,7 @@
 
 A Linux lab for the ILCE-1M2 4.00 application processor (AP) and camera processor (CP). Boot a disposable camera, inspect the UI, trace dictionary registration and replay bird detection on your own images. The repository contains source code, emulator patches, tests and research notes. Bring your own unpacked firmware.
 
-**Current limit** — In Movie P, stock 4.00 [wakes the modeled Adam accelerator, transfers a frame and submits graph 5](docs/frame-feed.md#first-adam-command). The paired guest times out waiting for the segmentation result. An [isolated Adam replay](docs/recognition.md#replay-the-first-segmentation-command) reaches the VIP run call with both inputs bound. It models the image-processing interrupts only. Live bird-eye AF remains unverified. The separate RGB diagnostic cannot measure physical camera frame rate, tracking or lens performance.
+**Current limit** — In Movie P, stock 4.00 [publishes a 64 × 36 mask, reads scene scores and launches a second frame](docs/frame-feed.md#replay-the-first-frame). The paired VM uses precomputed results from unchanged graphs 5 and 4. [Offline Adam replay](docs/recognition.md#second-frame-and-peak-processing) runs stock graph 18 up to the peak-processing hardware request. Live bird-eye AF, physical NPU selection and performance remain unverified.
 
 | Goal | Start here |
 | --- | --- |
