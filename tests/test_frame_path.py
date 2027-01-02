@@ -7,6 +7,25 @@ from vm import observe
 
 
 class CameraProbeTests(unittest.TestCase):
+    def test_capture_descriptor_and_gate_snapshot(self):
+        memory = {0x16126e0: bytes(48) + bytes.fromhex("41302010") + bytes(8) + bytes([2, 0, 0, 0]),
+                  0x1612b70: bytes([0, 0, 1, 0, 0, 1, 0, 0]),
+                  0x1612c00: bytes([3]) + bytes(12) + bytes([1, 0, 0]),
+                  0x1a073a4: bytes(4)}
+
+        def read(address, count):
+            self.assertEqual(len(memory[address]), count * 4)
+            return memory[address]
+
+        self.assertEqual(observe.capture_sample(read), {
+            "callback": "0x10203041", "busy": 2, "candidate": 1, "marks": [0, 1],
+            "countdown": 3, "enabled": 1, "inhibit": 0})
+        self.assertEqual(observe.decode("capture_descriptor", [0] * 4, []), {"address": "0x0"})
+        self.assertEqual(observe.decode("capture_descriptor", [0x200, 0, 0, 0], [0]*12 + [0x91]),
+                         {"address": "0x200", "callback": "0x91"})
+        self.assertEqual(observe.decode("capture_handler", [2, 0, 0, 0x91], []),
+                         {"mode": 2, "callback": "0x91"})
+
     def test_distinguish_init_stores_from_native_publishing(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as work:
             log = Path(work) / "cp.log"

@@ -60,3 +60,23 @@ python3 -B vm/observe.py report "$trace_dir" --run "$run_dir" \
 Omit `--require-feed` for the control. `--idt-sa` enables the SA peripheral independently of the IDT preload. The source is optional and needs frame-event bit 0. Use an immutable local file with no commas in its path. QEMU maps the file read-only and loops from index 0. A pending IIF interrupt retains the current frame until the guest acknowledges it. The `frame_feed` report samples the first eight latches, then powers of two. The feed check requires an acknowledged guest clock path plus increasing virtual timestamps and hashes matching two distinct source frames. A single still can loop but cannot pass the two-frame check.
 
 After building QEMU, run `python3 -B -m unittest discover -s tests -p test_frame_device.py` for a firmware-free device test. It drives the registers through QEMU's stdio qtest interface with the CPUs stopped. It checks virtual timing, interrupt acknowledgment, frame ownership and wraparound.
+
+## Synthetic CAM0 measurements
+
+Using both `--idt-sa` and `--feed` activates the [experimental measurement path](../vm/opd_device.h). With either option absent, the new measurement device is inactive. Firmware still has to issue a job. The device never writes a capture descriptor, OPD sequence, validity byte or exposure state.
+
+[COMPUTED] In the 4.00 CP, the CAM0 selector at `0x8cf80c` sets the parameter and result addresses. The stores at `0x801a70` and `0x801a7c` issue the two core commands. The decoder at `0x322abc` checks for `0x1000` before calling the statistics routine. The brightness consumer at `0x366c5e` reads 12-byte records. These observations establish software behavior. The device below is a test approximation.
+
+| Device input | Implemented behavior |
+| --- | --- |
+| SA base `0xf3590000` | Bit 0 at the base enables jobs. Command bits 1 and 2 at offset `0x0c` must both arrive for the same frame and address pair. |
+| Word addresses at offsets `0x1098` and `0x109c` | Require a RAM parameter block with a result destination 256 bytes later. Reject unmapped, device and unsupported memory. |
+| Parameter bytes at `+0x14` and `+0x20` | Scale 12 horizontal and 10 vertical boundaries by the last edge of each axis. Reject non-increasing edges. |
+| Raw result | Compute a [synthetic luma grid](../vm/opd_grid.h) and write only the first 1,188 bytes. The remaining statistics, color ratios, phase samples and full-resolution pixels are unmodeled. |
+| Completion | After a synthetic 100 µs delay, recheck enable and addresses. On successful write set the low half of `+0x10b8` to `0x1000`, then set bit 0 in both factor banks at `+0x204` and `+0x304`. Their masks and write-one-to-clear acknowledgments remain independent. |
+
+The delay, paired completion, brightness scaling and secondary metric are assumptions. The firmware-free tests compare all 99 cells on black and white input, guard bytes, factor acknowledgments and cancellation on destination changes. The `opd_completions` array in the report contains sampled device writes and their source sequence. Check `opd_grid_decode`, `opd_publish` and the metadata writers separately. The firmware can read an initialized empty grid many times without submitting a job.
+
+## Capture selection
+
+The vertical task supplies a descriptor to its enqueue routine at `0x5294e0`. A null argument skips the enqueue. Compare `capture_mode_word` and `capture_handler` from the selector with `capture_descriptor` and `capture_enqueue`. The preview command also samples the current descriptor callback, enable, countdown and inhibit flags under `capture_queue`. A selected callback is evidence of scheduling only. Follow it through `idt_update` and `opd_submit` before attributing an empty result to the measurement device.

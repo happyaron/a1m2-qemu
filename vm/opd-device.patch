@@ -1,0 +1,50 @@
+--- a/hw/arm/sony-a6700-cp.c
++++ b/hw/arm/sony-a6700-cp.c
+@@ -4963,6 +4963,8 @@
+     return v;
+ }
+ 
++static void cp_opd_command(uint32_t bits);
++
+ static void cp_sa_written(CpRegs *r, hwaddr word)
+ {
+     CpSa *m = cp_sa;
+@@ -4983,6 +4985,7 @@
+         }
+     }
+     if (word == 0x0C) {
++        cp_opd_command(r->r[word >> 2]);
+         for (unsigned j = 0; j < 2; j++) {
+             if (!(r->r[0x0C >> 2] & (j ? BIT(16) : BIT(0))) || m->running[j]) {
+                 continue;
+@@ -5152,6 +5155,8 @@
+     error_printf("cp-frame-feed: opened %zu RGB24 frames\n", len / CP_FRAME_BYTES);
+ }
+ 
++#include "opd_device.h"
++
+ static void cp_iif_update(void)
+ {
+     uint32_t *r = cp_iif->r;
+@@ -8895,7 +8900,10 @@
+     if (s->cp_idt_sa) {
+         MemoryRegion *sa_mr = cp_create_regs(sysmem, "cp-idt-sa", CP_SA_BASE, 0x1000, false);
+ 
+-        cp_create_regs(sysmem, "cp-idt-sa-apb", CP_SA_BASE + 0x1000, 0x1000, false);
++        MemoryRegion *apb = cp_create_regs(sysmem, "cp-idt-sa-apb",
++                                           CP_SA_BASE + 0x1000, 0x1000, false);
++
++        cp_sa_apb = container_of(apb, CpRegs, mr);
+         cp_sa_create(sa_mr, gic);
+     }
+     if (s->cp_disp_latch) {
+@@ -9156,6 +9164,9 @@
+     }
+     if (s->frame_source) {
+         cp_frame_open(s);
++        if (s->cp_idt_sa) {
++            cp_opd_init();
++        }
+     }
+     if (s->zpd_window) {
+         /*

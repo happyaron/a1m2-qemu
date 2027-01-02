@@ -2,12 +2,13 @@
 from hashlib import sha256
 from pathlib import Path
 import selectors
+from struct import pack
 import subprocess
 import tempfile
 import unittest
 
 from vm.frame_source import pattern_frames
-from vm.observe import feed_ticks
+from vm.observe import feed_ticks, opd_completions
 from vm.run import QEMU
 
 PIPE = 0xF5410000
@@ -69,6 +70,12 @@ class QTest:
 
     def writel(self, address, value):
         self.command(f"writel {address:#x} {value:#x}")
+
+    def read(self, address, size):
+        return bytes.fromhex(self.command(f"read {address:#x} {size:#x}").removeprefix("0x"))
+
+    def write(self, address, data):
+        self.command(f"write {address:#x} {len(data):#x} 0x{data.hex()}")
 
     def step(self, nanoseconds):
         return int(self.command(f"clock_step {nanoseconds}"), 0)
@@ -149,6 +156,105 @@ class FrameDeviceTests(unittest.TestCase):
                 self.assertTrue(all(a["time_ns"] < b["time_ns"]
                                     for a, b in zip(ticks, ticks[1:])))
                 self.assertEqual(ticks[1]["time_ns"] - ticks[0]["time_ns"], 4 * PERIOD_NS)
+
+    def test_opd_paired_jobs_write_only_valid_brightness_results(self):
+        scratch = Path(__file__).resolve().parents[1] / ".tmp"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            directory = Path(directory)
+            source = directory / "black-white.rgb"
+            source.write_bytes(bytes(640 * 480 * 3) + bytes([255]) * (640 * 480 * 3))
+            options = f"cp-frame-events=3,cp-frame-source={source},cp-idt-sa=on"
+            with QTest(directory, options) as qtest:
+                sa, params, result = 0xf3590000, 0x02005f00, 0x02006000
+                result_size = 99 * 12
+                sentinel = bytes([0xa5]) * (result_size + 4)
+                for address, value in ((sa, 1), (sa + 0x208, 1), (sa + 0x308, 1),
+                                       (sa + 0x1098, params // 4), (sa + 0x109c, result // 4)):
+                    qtest.writel(address, value)
+                for offset, edges in ((0x14, bytes(range(12))), (0x20, bytes(range(10)) + bytes(2))):
+                    for index in range(0, len(edges), 4):
+                        qtest.writel(params + offset + index,
+                                     int.from_bytes(edges[index:index + 4], "little"))
+                original_params = qtest.read(params, 0x2c)
+                qtest.writel(result - 4, 0x76543210)
+
+                def submit():
+                    qtest.writel(sa + 0xc, 2)
+                    qtest.writel(sa + 0xc, 4)
+
+                def untouched():
+                    self.assertEqual(qtest.read(result, len(sentinel)), sentinel)
+                    self.assertEqual(qtest.readl(sa + 0x204), 0)
+                    self.assertEqual(qtest.readl(sa + 0x304), 0)
+
+                qtest.write(result, sentinel)
+                submit()  # No frame has been latched yet.
+                qtest.step(100_000)
+                untouched()
+                configure_frame_clock(qtest)
+                qtest.step(PERIOD_NS + PHASE_NS)
+                self.assertEqual(qtest.feed()[-1]["index"], 0)
+                # One core, even if retriggered, cannot retire a paired job.
+                qtest.writel(sa + 0xc, 2)
+                qtest.step(100_000)
+                untouched()
+
+                # Returning the destination to the guest before completion
+                # cancels the write, even with both commands issued.
+                submit()
+                qtest.writel(sa + 0x109c, 0)
+                qtest.step(100_000)
+                untouched()
+                qtest.writel(sa + 0x109c, result // 4)
+
+                for luma16 in (0, 65535):
+                    qtest.write(result, sentinel)
+                    submit()
+                    qtest.step(99_999)
+                    untouched()
+                    qtest.step(1)
+                    self.assertEqual(qtest.readl(sa + 0x10b8) & 0xffff, 0x1000)
+                    expected = bytearray()
+                    for y in range(9):
+                        for x in range(11):
+                            count = ((x + 1) * 640 // 11 - x * 640 // 11) * (
+                                (y + 1) * 480 // 9 - y * 480 // 9)
+                            expected.extend(pack("<III", count, 2 * count * luma16, 2 * luma16))
+                    self.assertEqual(qtest.read(result, result_size), bytes(expected))
+                    self.assertEqual(opd_completions(qtest.logs())[-1], {
+                        "completed": 1 if not luma16 else 2,
+                        "sequence": qtest.feed()[-1]["sequence"],
+                        "output": hex(result), "sha256": sha256(expected).hexdigest()})
+                    self.assertEqual(qtest.readl(result + result_size), 0xa5a5a5a5)
+                    self.assertEqual(qtest.readl(result - 4), 0x76543210)
+                    self.assertEqual(qtest.read(params, 0x2c), original_params)
+                    for factor in (sa + 0x204, sa + 0x304):
+                        self.assertEqual(qtest.readl(factor), 1)
+                        qtest.writel(factor, 2)
+                        self.assertEqual(qtest.readl(factor), 1)
+                        qtest.writel(factor, 1)
+                        self.assertEqual(qtest.readl(factor), 0)
+                    if luma16 == 0:
+                        qtest.writel(IIF + 0x48, 1)
+                        qtest.step(PERIOD_NS)
+                        self.assertEqual(qtest.feed()[-1]["index"], 1)
+
+                # Bad geometry, a displaced destination, and an MMIO destination fail closed.
+                for invalid in ("geometry", "destination", "mmio"):
+                    with self.subTest(invalid=invalid):
+                        qtest.write(result, sentinel)
+                        qtest.write(params, original_params)
+                        qtest.writel(sa + 0x109c, result // 4)
+                        if invalid == "geometry":
+                            qtest.writel(params + 0x14, 0)
+                        else:
+                            destination = result + 4 if invalid == "destination" else sa + 0x200
+                            qtest.writel(sa + 0x109c, destination // 4)
+                        submit()
+                        qtest.step(100_000)
+                        untouched()
+                self.assertEqual(len(opd_completions(qtest.logs())), 2)
 
 
 if __name__ == "__main__":

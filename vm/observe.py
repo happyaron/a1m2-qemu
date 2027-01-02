@@ -152,6 +152,14 @@ CP = {
     "ec_ready_check": (0x3784bc,), "ec_publish": (0x378dd2,),
     "vd_flag": (0x5296ac,), "vd_step": (0x51e7d8,),
     "vd_work": (0x509f88,), "vd_mode": (0x50a04a,), "vd_sequence": (0x52980a,),
+    "capture_wait": (0x529308,), "capture_resource": (0x5293fe,),
+    "capture_busy": (0x529458,), "capture_enabled": (0x529474,),
+    "capture_inhibit": (0x529484,), "capture_descriptor": (0x5294e0, 0, 13),
+    "capture_allocated": (0xbbda8c,), "capture_enqueue": (0xbbda8e,),
+    "capture_mode_check": (0x5253a6,), "capture_candidate": (0x52540a,),
+    "capture_select": (0x5261c6,), "capture_compare": (0x5262da,),
+    "capture_alternate": (0x52682e,), "capture_mode_word": (0x50af1a,),
+    "capture_handler": (0xbbeebe,),
     "hs_drive": (0x509d50,), "hs_first": (0x509d9a,), "hs_second": (0x509dec,),
     "fdt_update": (0x532d24,), "fdt_gate": (0x532d72,), "fdt_clear": (0x532f44,),
     "fdt_geom": (0x533064,), "fdt_mode": (0x53307c,),
@@ -281,6 +289,21 @@ def decode(event, registers, words):
         return registers[:2]
     if event == "cam_event_callback":
         return hex(registers[2])
+    if event == "capture_handler":
+        return {"mode": registers[0], "callback": hex(registers[3])}
+    if event == "capture_descriptor":
+        result = {"address": hex(registers[0])}
+        if len(words) == 13:
+            result["callback"] = hex(words[12])
+        return result
+    if event == "capture_mode_word":
+        return hex(registers[1])
+    if event in ("capture_busy", "capture_enabled"):
+        return registers[1]
+    if event in ("capture_wait", "capture_resource", "capture_inhibit",
+                 "capture_allocated", "capture_mode_check", "capture_candidate",
+                 "capture_select", "capture_compare"):
+        return registers[0]
     if event == "frame_input" and len(words) == 26:
         return {"planes": [hex(words[i] | words[i+1] << 32) for i in range(0, 20, 4)],
                 "buffer_handle": hex(words[21]), "frame_id": words[22] & 0xffff,
@@ -455,6 +478,7 @@ def report(directory, run):
         result["scripted_adam"] = "adam-stub-status=" in cmd
         log = (run / "cp/qemu.out").read_text(errors="replace")
         result["frame_feed"] = feed_ticks(log)
+        result["opd_completions"] = opd_completions(log)
         if "cp-frame-events=" in cmd:
             result["frame_events"] = {
                 "initial_mask": int(re.search(r"cp-frame-events=(\d+)", cmd)[1]),
@@ -490,6 +514,15 @@ def feed_ticks(log):
              "sha256": digest}
             for sequence, index, time, digest in re.findall(
                 r"^cp-frame-feed: sequence=(\d+) index=(\d+) time_ns=(\d+) "
+                r"sha256=([0-9a-f]{64})$", log, re.M)]
+
+
+def opd_completions(log):
+    """Device writes to raw stats RAM, before any firmware processing."""
+    return [{"completed": int(number), "sequence": int(sequence),
+             "output": address, "sha256": digest}
+            for number, sequence, address, digest in re.findall(
+                r"^cp-opd: completed=(\d+) sequence=(\d+) output=(0x[0-9a-f]+) "
                 r"sha256=([0-9a-f]{64})$", log, re.M)]
 
 
@@ -682,6 +715,18 @@ def opd_sample(read):
     return {"index": selected, "buffers": results}
 
 
+def capture_sample(read):
+    """Snapshot the VD_Root capture descriptor and its selection gates."""
+    descriptor = read(0x16126e0, 16)
+    flags = read(0x1612b70, 2)
+    timing = read(0x1612c00, 4)
+    return {"callback": hex(unpack_from("<I", descriptor, 0x30)[0]),
+            "busy": unpack_from("<I", descriptor, 0x3c)[0],
+            "candidate": flags[2], "marks": [flags[3], flags[5]],
+            "countdown": unpack_from("<I", timing)[0], "enabled": timing[13],
+            "inhibit": read(0x1a073a4, 1)[3]}
+
+
 def live_preview(run):
     """Read only fixed RAM locations and the timing mask, without pausing the guest."""
     sys.path.insert(0, str(EMU / "tools"))
@@ -726,6 +771,7 @@ def live_preview(run):
             "idt_sync_state": unpack_from("<I", read(0x19500bc, 1))[0],
             "cam_step_enable": read(0x1616f04, 1)[2],
             "idt_resources": {k: read(0x1938cb0 + i * 64, 2)[5] for k, i in rows.items()},
+            "capture_queue": capture_sample(read),
             "opd": opd_sample(read),
             "cam_report": hex(unpack_from("<H", read(0x1612e00, 1))[0]),
             "ec_sequence_address": hex(pair),
