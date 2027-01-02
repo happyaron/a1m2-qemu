@@ -13,7 +13,7 @@ import tempfile
 import time
 
 if __package__:
-    from . import adam_list, bird_list, detector_list
+    from . import adam_list, bird_list, detector_list, saip
     from .adam_params import TRANSFER_SHA256
     from .idt import DIGEST as IDT_DIGEST
     from .prepare import ROOT, EMU, DEV, SLOTS
@@ -21,6 +21,7 @@ else:
     import adam_list
     import bird_list
     import detector_list
+    import saip
     from adam_params import TRANSFER_SHA256
     from idt import DIGEST as IDT_DIGEST
     from prepare import ROOT, EMU, DEV, SLOTS
@@ -60,6 +61,7 @@ APP = {
 # Count completed word stores, including the effective address and data.
 # H+0x84 controls the frame. Only M+0x84 sets the paired-line destination.
 CP_STORES = {
+    "opd_a_init": (0x8d24c4,),  # Positive control for CP word-store observations
     "zpd_seeded": (0xbdd0ea,), "zpd_requested": (0xbdd2a6,),
     "zpd_destination": (0xbf40ee,), "zpd_control": (0xbf3ce4,),
     "zpd_seed_ready": (0xbdd356,), "zpd_request_ready": (0xbdd3d0,),
@@ -67,9 +69,12 @@ CP_STORES = {
 }
 CP = {
     **CP_STORES,
+    "zpd_init": (0xbe52b2,), "zpd_install": (0xbef74c,),
+    "zpd_irq_setup": (0xbf2fee,), "zpd_sequence": (0xbe6e48,),
+    "zpd_frame": (0xbef61a,), "zpd_frame_call": (0xbef644,),
     "zpd_allocate": (0xa8b28a, 0, 5), "zpd_gate": (0xa8b2c6,),
     "zpd_object": (0xbdd008,), "zpd_request": (0xbed6f2,),
-    "zpd_match": (0xbdd118,), "zpd_regions": (0xbdd296,),
+    "zpd_compare": (0xbdd118,), "zpd_match": (0xbdd124,), "zpd_regions": (0xbdd296,),
     "zpd_prepare": (0xbed780,), "zpd_fetch": (0xbedcc0,),
     "zpd_hit": (0xbedcca,), "zpd_pack": (0xbf3dca,),
     "zpd_descriptor": (0xbf4102, 2, 38), "zpd_arm": (0xbf34d2,),
@@ -373,6 +378,10 @@ def build():
 
 
 def decode(event, registers, words):
+    if event == "opd_a_init" and len(words) == 2:
+        return {"address": hex(words[0]), "value": words[1]}
+    if event.startswith(("zpd_", "saip_")):
+        return saip.decode(event, registers, words)
     if event == "subject_request" and len(words) == 3:
         return {"command": hex(words[0]), "target": words[2] & 255}
     if event == "subject_apply" and registers[0] == 0x1502ec8:
@@ -642,6 +651,7 @@ def events(path):
     counts, samples, totals, order = {}, {}, {}, []
     ec_writers, sensor_writers = {}, {}
     eye_decision = {}
+    saip_rows = []
     handshake = []
     wake = []
     dfs = []
@@ -680,6 +690,8 @@ def events(path):
                      "vd_cam_result") and int(number) <= 64:
             clock.append((event, int(number), *values[:2]))
         sample = decode(event, values[:4], values[4:])
+        if event.startswith(("zpd_", "saip_")):
+            saip_rows.append((event, int(number), sample))
         # A rejected crop can skip the thresholds entirely. Align the observed
         # gates to their own converter output before indexing later scans.
         if event in ("xed_peak_bits", "xed_threshold", "bird_left_min", "bird_right_min", "bird_invalid"):
@@ -703,6 +715,16 @@ def events(path):
             samples.setdefault(event, []).append(sample)
     result = {"final_counts": bool(totals), "hits": counts | totals, "samples": samples,
               "first_hits": order}
+    if "zpd_destination" in counts:
+        stores = samples.get("zpd_destination", [])
+        result["saip"] = {
+            "final_counts": all(k in totals for k in counts if k.startswith(("zpd_", "saip_"))),
+            "hits": {k: n for k, n in result["hits"].items() if k.startswith(("zpd_", "saip_"))},
+            "destination_samples": len(stores),
+            "nonzero_samples": sum(s["p"] != "0x0" for s in stores),
+            "direct_samples": sum(s["direct_bank"] is not None for s in stores),
+            "matched_job": saip.witness(saip_rows),
+        }
     if dfs:
         result["dfs"] = dfs
     if handshake:
@@ -1167,6 +1189,16 @@ def require_camcore(trace):
         raise ValueError("CP exception or link failure during CamCore run")
 
 
+def require_saip(trace):
+    evidence = trace["cp"].get("saip")
+    if not evidence or not evidence["final_counts"]:
+        raise ValueError("Missing finalized ZPD and SaipDnb probes")
+    if not evidence["nonzero_samples"]:
+        raise ValueError("No sampled nonzero ZPD paired-line destination at M+0x84")
+    if not evidence["matched_job"]:
+        raise ValueError("No uninterrupted ZPD and SaipDnb job through successful conversion")
+
+
 def require_opd_job(trace):
     """Check guest dispatch and one synthetic raw grid, independently of its consumption."""
     steps = ["dfs_continue", "fdt_update", "idt_update", "idt_params_copy",
@@ -1376,6 +1408,7 @@ def live_preview(run, require_running_feed=False):
             "cam_step_enable": read(0x1616f04, 1)[2],
             "idt_resources": {k: read(0x1938cb0 + i * 64, 2)[5] for k, i in rows.items()},
             "capture_queue": capture_sample(read),
+            "saip": saip.snapshot(read),
             "opd": opd_sample(read),
             "cam_report": hex(unpack_from("<H", read(0x1612e00, 1))[0]),
             "ec_sequence_address": hex(pair),
@@ -1448,6 +1481,8 @@ if __name__ == "__main__":
                       help="Require Adam PowerDown and the first frame-triggered GPIO wake")
     read.add_argument("--require-prc", action="store_true",
                       help="Require CamCore, PRC completion and matching native frame descriptors")
+    read.add_argument("--require-saip", action="store_true",
+                      help="Require a paired-line destination and matching native SaipDnb conversion")
     read.add_argument("--require-opd-job", action="store_true",
                       help="Require native OPD dispatch and a device grid write in --run")
     read.add_argument("--require-opd-stream", action="store_true",
@@ -1519,6 +1554,8 @@ if __name__ == "__main__":
             require_prc(trace)
         elif options.require_camcore:
             require_camcore(trace)
+        if options.require_saip:
+            require_saip(trace)
         if options.require_opd_stream:
             require_opd_stream(trace)
         elif options.require_opd_job:
