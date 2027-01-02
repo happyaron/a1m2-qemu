@@ -16,6 +16,7 @@ struct point {
     uint32_t address;
     uint8_t code[CODE];
     int payload_reg, words;
+    bool store;
     int hits;
 };
 static struct point points[] = {
@@ -50,9 +51,8 @@ static void init_cpu(unsigned cpu, void *unused)
     fflush(logfile);
 }
 
-static void on_hit(unsigned cpu, void *data)
+static void log_hit(unsigned cpu, const struct hit *hit, uint64_t addr, uint32_t value)
 {
-    const struct hit *hit = data;
     struct point *p = hit->point;
     g_autoptr(GByteArray) buf = g_byte_array_sized_new(64);
     if (cpu >= MAX_CPU || !qemu_plugin_read_memory_vaddr(hit->pc, buf, CODE) ||
@@ -75,6 +75,8 @@ static void on_hit(unsigned cpu, void *data)
             g_get_monotonic_time(), cpu, p->event, n, hit->pc);
     for (int i = 0; i < 4; i++)
         fprintf(logfile, " 0x%" PRIx64, r[i]);
+    if (p->store)
+        fprintf(logfile, " 0x%" PRIx64 " 0x%x", addr, value);
     if (!p->words && p->payload_reg >= 4)
         fprintf(logfile, " 0x%" PRIx64, r[p->payload_reg]);
     int words = p->words;
@@ -125,6 +127,18 @@ static void on_hit(unsigned cpu, void *data)
     fputc('\n', logfile);
     fflush(logfile);
     funlockfile(logfile);
+}
+
+static void on_hit(unsigned cpu, void *data)
+{
+    log_hit(cpu, data, 0, 0);
+}
+
+static void on_store(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, void *data)
+{
+    qemu_plugin_mem_value v = qemu_plugin_mem_get_value(info);
+    if (v.type == QEMU_PLUGIN_MEM_VALUE_U32)
+        log_hit(cpu, data, addr, v.data.u32);
 }
 
 /* Trace camera scheduling, OPD and exposure inputs, including writes inside
@@ -248,7 +262,11 @@ static void translate(struct qemu_plugin_tb *tb, void *unused)
                 continue;
             struct hit *hit = g_new(struct hit, 1);
             *hit = (struct hit){p, pc};
-            qemu_plugin_register_vcpu_insn_exec_cb(insn, on_hit, QEMU_PLUGIN_CB_R_REGS, hit);
+            if (p->store)
+                qemu_plugin_register_vcpu_mem_cb(insn, on_store, QEMU_PLUGIN_CB_R_REGS,
+                                                 QEMU_PLUGIN_MEM_W, hit);
+            else
+                qemu_plugin_register_vcpu_insn_exec_cb(insn, on_hit, QEMU_PLUGIN_CB_R_REGS, hit);
         }
     }
 }

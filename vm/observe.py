@@ -57,7 +57,30 @@ APP = {
     "target_request": (0x31f1264, 0, 2), "target_send": (0x31f12d4, 1, 3),
     "detection_send": (0x31f1180, 1, 5), "bird_settings": (0x31c56f0,),
 }
+# Count completed word stores, including the effective address and data.
+# H+0x84 controls the frame. Only M+0x84 sets the paired-line destination.
+CP_STORES = {
+    "zpd_seeded": (0xbdd0ea,), "zpd_requested": (0xbdd2a6,),
+    "zpd_destination": (0xbf40ee,), "zpd_control": (0xbf3ce4,),
+    "zpd_seed_ready": (0xbdd356,), "zpd_request_ready": (0xbdd3d0,),
+    "saip_accepted": (0xbdd432,), "saip_converted": (0xbdd4f6,),
+}
 CP = {
+    **CP_STORES,
+    "zpd_allocate": (0xa8b28a, 0, 5), "zpd_gate": (0xa8b2c6,),
+    "zpd_object": (0xbdd008,), "zpd_request": (0xbed6f2,),
+    "zpd_match": (0xbdd118,), "zpd_regions": (0xbdd296,),
+    "zpd_prepare": (0xbed780,), "zpd_fetch": (0xbedcc0,),
+    "zpd_hit": (0xbedcca,), "zpd_pack": (0xbf3dca,),
+    "zpd_descriptor": (0xbf4102, 2, 38), "zpd_arm": (0xbf34d2,),
+    "zpd_irq6": (0xbf2efa,), "zpd_callback": (0xbed112,),
+    "zpd_worker": (0xbdcdcc,), "zpd_check_seed": (0xbdd2f6,),
+    "zpd_check_request": (0xbdd35c,),
+    "saip_init": (0x56359c,), "saip_gate": (0xbdd3dc,),
+    "saip_busy": (0xbdd3ee,), "saip_build": (0xbdc7d2, 1, 23),
+    "saip_input": (0xbdc83a, 1, 6), "saip_submit": (0xbdd424, 4, 0),
+    "saip_callback": (0xbdcbf8,), "saip_delivery": (0xbdcf8a, 2, 2),
+    "saip_matched": (0xbdd492, 4, 0), "saip_result": (0xbdca5a,),
     "reset_release": (0x152f6a,), "error_pin": (0x152f74,), "ready_pin": (0x152f8a,),
     "boot_error": (0x152fb4,), "ready_timeout": (0x152fd2,), "driver_state": (0x15313e,),
     "cp_start": (0x108000,), "seq_wait": (0x15e286,), "seq_command": (0x15e2aa,),
@@ -335,7 +358,8 @@ def build():
             if len(code) != 24:
                 raise ValueError(label)
             values = ",".join(map(str, code))
-            points.append(f'{{"{side}","{label}",{address},{{{values}}},{reg},{length},0}},')
+            store = int(label in CP_STORES)
+            points.append(f'{{"{side}","{label}",{address},{{{values}}},{reg},{length},{store},0}},')
     PLUGIN.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(dir=PLUGIN.parent) as work:
         stage = Path(work)
