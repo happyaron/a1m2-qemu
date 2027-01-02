@@ -13,12 +13,13 @@ import tempfile
 import time
 
 if __package__:
-    from . import adam_list, detector_list
+    from . import adam_list, bird_list, detector_list
     from .adam_params import TRANSFER_SHA256
     from .idt import DIGEST as IDT_DIGEST
     from .prepare import ROOT, EMU, DEV, SLOTS
 else:
     import adam_list
+    import bird_list
     import detector_list
     from adam_params import TRANSFER_SHA256
     from idt import DIGEST as IDT_DIGEST
@@ -115,6 +116,13 @@ CP = {
     "subject_request": (0x38406c, 0, 3), "subject_apply": (0x38408e,),
     "subject_tuning": (0x2fd4c0,), "subject_profile": (0x2ffd9a,),
     "keypoint_select": (0x2f997c,), "keypoint_gate": (0x2fa6d4,),
+    "keypoint_result": (0x2fa8be,), "keypoint_callback": (0x2fbe94,),
+    "keypoint_plan": (0x30a30e, 1, 2), "keypoint_route": (0x3132e2,),
+    "xed_convert": (0x89d2d6,), "xed_output": (0x89cfba, 1, 50),
+    "xed_threshold": (0x89d564,), "xed_gate": (0x89d5c0, 5, 0),
+    "xed_publish": (0x89d8e6, 1, 50), "xhd_count": (0x2f823e,),
+    "keypoint_pattern": (0x30ea54,),
+    "xed_invalidate": (0x89d642,),
     "keypoint_admit": (0x2fa766,), "keypoint_submit": (0x15d632, 0, 3),
     "xhd_binding": (0x2f7550, 2, 1), "xed_binding": (0x2f6206, 2, 1),
     "xhd_consume": (0x2f77f4,), "xhd_request": (0x2cabc4,),
@@ -343,8 +351,32 @@ def decode(event, registers, words):
         return {"command": hex(words[0]), "target": words[2] & 255}
     if event == "subject_apply" and registers[0] == 0x1502ec8:
         return registers[1]
-    if event in ("keypoint_admit", "subject_tuning", "subject_profile"):
+    if event in ("keypoint_admit", "keypoint_result", "subject_tuning", "subject_profile"):
         return registers[0]
+    if event == "keypoint_plan" and len(words) == 2:
+        return {"count": words[0], "regions": hex(words[1])}
+    if event == "keypoint_route":
+        return {"region": hex(registers[2]), "driver": registers[3]}
+    if event == "xed_threshold":
+        return unpack_from("<f", pack("<I", registers[0]))[0]
+    if event == "xed_gate" and words:
+        return {"enabled": bool(registers[0] & 1), "passing": words[0] & 255}
+    if event == "keypoint_pattern":
+        return {"pattern": registers[1], "target": registers[3]}
+    if event == "xhd_count":
+        return registers[3]
+    if event == "xed_publish":
+        return {"count": registers[2], "first": decode("xed_output", registers, words)
+                if registers[2] else None}
+    if event == "xed_output" and len(words) == 50:
+        data = pack("<50I", *words)
+        row = dict(valid=bool(data[0]), target=data[0xa9], part=data[0xaa])
+        if row["valid"]:
+            row["score"], = unpack_from("<f", data, 8)
+            for name, offset in (("left", 0x58), ("right", 0x6c), ("nose", 0x80)):
+                score, x, y, visibility = unpack_from("<f4xffB", data, offset)
+                row[name] = dict(score=score, x=x, y=y, visibility=visibility)
+        return row
     if event == "keypoint_select":
         return registers[2]
     if event == "keypoint_submit" and words:
@@ -352,7 +384,7 @@ def decode(event, registers, words):
     if event in ("body_descriptors", "eye_descriptors") and len(words) == 2:
         return {"graph": words[1], "block": hex(registers[1]), "count": registers[2]}
     if event in ("xhd_binding", "xed_binding") and words:
-        return {"graph": words[0], "address": hex(registers[2])}
+        return {"address": hex(registers[2])}
     if event in ("adam_job_done", "adam_job_alt") and len(words) >= 10:
         row = decode("adam_command_queue", [], words[:10])
         row["status"] = registers[0]
@@ -700,6 +732,7 @@ def report(directory, run):
                 r"sha256=([0-9a-f]{64})$", log, re.M)]
         result["adam_frame"] = first_adam_frame(result)
         result["adam_spi"] = re.findall(r"^adam-ssi: (.+)$", log, re.M)
+        result["xed"] = re.findall(r"^adam-xed: (.+)$", log, re.M)
         result["scene"] = re.findall(r"^adam-scene: (.+)$", log, re.M)
         result["sema"] = re.findall(r"^adam-sema: (.+)$", log, re.M)
         result["adam_pending"] = log.count("adam-stub: post-wake strobe, completion withheld")
@@ -960,7 +993,7 @@ def require_sema(trace, execution):
         raise ValueError("Segmentation execution differs from the CP request")
     expected = [f"matched frame={frame} result={compact}", "ack=1",
                 f"read bytes=2304 sha256={compact}"]
-    if trace["sema"] != expected or trace["cp"]["hits"]["adam_gpio_irq"] < 4:
+    if trace["sema"][:3] != expected or trace["cp"]["hits"]["adam_gpio_irq"] < 4:
         raise ValueError("Missing matching segmentation completion or compact mask read")
     destination = require_destination(trace, execution, 13, "0x10518840", 2304)
     cp = trace["cp"]
@@ -1005,7 +1038,7 @@ def require_scene(trace, execution):
             not any(w["address"] == "0x10496000" and w["bytes"] == 0x4d0 and
                     w["sha256"] == execution["list_sha256"] for w in trace["adam_writes"][8:]) or
             execution["ack"] != [*command[:3], 1] or execution["gpio_levels"] != [1] or
-            trace["scene"] != [f"matched frame={frame} result={digest}", "ack=1",
+            trace["scene"][:3] != [f"matched frame={frame} result={digest}", "ack=1",
                                f"read bytes=64 sha256={digest}"]):
         raise ValueError("Missing matched scene execution and result read")
     require_destination(trace, execution, 0, "0x104dfcd0", 64)
@@ -1349,6 +1382,10 @@ if __name__ == "__main__":
                       help="Require a matching SCU mode, native fixed notification and capture continuation")
     read.add_argument("--require-camcore", action="store_true",
                       help="Require repeated native L0 delivery without layer errors or a CP stop")
+    read.add_argument("--require-bird-command", action="store_true",
+                      help="Verify the Bird setting, frame, three slot 7 calls and peak command")
+    read.add_argument("--require-xed", type=Path, metavar="JSON",
+                      help="Verify the first Bird readback and successful CP result callback")
     read.add_argument("--require-detector-command", action="store_true",
                       help="Verify the second wake, frame and detector-list.bin launch after --require-scene")
     read.add_argument("--require-scene", type=Path, metavar="JSON",
@@ -1386,6 +1423,8 @@ if __name__ == "__main__":
             require_power_down(trace)
         elif options.require_load:
             require_load(trace)
+        if (options.require_bird_command or options.require_xed) and not options.require_scene:
+            parser.error("Bird verification requires --require-scene")
         if options.require_detector_command and not options.require_scene:
             parser.error("--require-detector-command requires --require-scene")
         if options.require_scene and not options.require_sema:
@@ -1394,6 +1433,13 @@ if __name__ == "__main__":
             require_sema(trace, json.loads(options.require_sema.read_text()))
             if options.require_scene:
                 require_scene(trace, json.loads(options.require_scene.read_text()))
+            if options.require_bird_command or options.require_xed:
+                trace["bird"] = bird_list.verify_capture(trace, options.trace)
+            if options.require_xed:
+                execution = json.loads(options.require_xed.read_text())
+                bird_list.require_delivery(trace, execution)
+                trace["bird"]["cp_result"] = hex(require_destination(
+                    trace, execution, 12, "0xfff0000", 0x520))
             if options.require_detector_command:
                 trace["detector"] = detector_list.verify_capture(
                     trace, (options.trace / "detector-list.bin").read_bytes())

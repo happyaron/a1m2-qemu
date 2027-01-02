@@ -90,7 +90,8 @@ static void on_hit(unsigned cpu, void *data)
             uint32_t job[10];
             memcpy(job, buf->data, sizeof(job));
             if (job[3] == 1 && ((job[8] == 0x10518840 && job[9] == 0x900) ||
-                                (job[8] == 0x104dfcd0 && job[9] == 64)) &&
+                                (job[8] == 0x104dfcd0 && job[9] == 64) ||
+                                (job[8] == 0x0fff0000 && (job[9] == 0x520 || job[9] == 0x260))) &&
                 qemu_plugin_read_memory_vaddr(job[7], buf, job[9])) {
                 g_autofree char *sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
                                                                   buf->data, job[9]);

@@ -52,10 +52,8 @@ def _copy_matches(job, write, address, size, done):
                 row["target"] == job["callback"] for row in done))
 
 
-def verify_capture(trace, data):
-    """Match the list image to both uploads, successful copy callbacks and launch."""
-    source, graph_ids = _decode(data)
-    list_sha = sha256(data).hexdigest()
+def second_frame(trace, source):
+    """Verify the next PRC-to-Adam upload and its associated CP callbacks."""
     cp = trace["cp"]
     samples = cp["samples"]
     jobs = samples.get("adam_command_queue", [])
@@ -77,15 +75,13 @@ def verify_capture(trace, data):
             plane["sha256"] != frame_write["sha256"]):
         raise ValueError("Second frame differs from the queued PRC plane")
 
-    list_job = next((row for row in jobs if row["type"] == 8 and row["callback"] == "0x68adef"
-                     and any(copy["adam"] == hex(BASE) for copy in row.get("copies", []))), None)
-    request = next((row for row in jobs if row["type"] == 4 and row.get("request") == COMMAND), None)
-    if (not list_job or not request or
-            not frame_job["host_us"] < list_job["host_us"] < request["host_us"] or
-            not any(row["host_us"] > frame_write["host_us"] and row["sha256"] == list_sha and
-                    _copy_matches(list_job, row, hex(BASE), LIST_BYTES, done) for row in writes)):
-        raise ValueError("Detector list differs from the successful queued DMA copy")
+    return frame_job, frame_write
 
+
+def second_launch(trace, command, completed):
+    """Match the next wake, command, SPI receipt and launch edge."""
+    cp = trace["cp"]
+    samples = cp["samples"]
     if (trace["commands"][4:5] != [[1, 0, 0, 0]] or
             trace["completion"][10:14] != ["power-down matched", "P17.0 low ack=1",
                                            "P9.11 wake pulse", "P17.0 high wake=1"] or
@@ -103,14 +99,36 @@ def verify_capture(trace, data):
     if len(commands) < 3:
         raise ValueError("Missing detector command receipt or P0.6 launch")
     spi = bus[commands[2] - 1:commands[2] + 6]
-    if (trace["commands"][5:6] != [COMMAND] or samples.get("adam_spi_cmd", [])[2:3] != [COMMAND] or
+    if (trace["commands"][5:6] != [command] or samples.get("adam_spi_cmd", [])[2:3] != [command] or
             samples.get("adam_spi_result", [])[3:4] != [0] or
             spi[:3] != ["request phase=1", header, "request phase=2"] or
             spi[5:] != ["request phase=3", "receipt bytes=16"] or
             not spi[3].startswith("DMA9 ") or not spi[4].startswith("DMA3 ") or
             any(not line.endswith(" bytes=16") for line in spi[3:5]) or
             samples.get("adam_gpio_event", [])[5:8] != [6, 14, 6] or
-            cp["hits"].get("adam_strobe", 0) < 6 or trace.get("adam_pending", 0) < 1):
+            cp["hits"].get("adam_strobe", 0) < 6 or
+            not (completed or trace.get("adam_pending", 0))):
         raise ValueError("Missing detector command receipt or P0.6 launch")
+
+
+def verify_capture(trace, data):
+    """Match the list image to both uploads, successful copy callbacks and launch."""
+    source, graph_ids = _decode(data)
+    list_sha = sha256(data).hexdigest()
+    samples = trace["cp"]["samples"]
+    jobs = samples.get("adam_command_queue", [])
+    done = samples.get("adam_job_done", [])
+    writes = trace["adam_writes"]
+    frame_job, frame_write = second_frame(trace, source)
+    list_job = next((row for row in jobs if row["type"] == 8 and row["callback"] == "0x68adef"
+                     and any(copy["adam"] == hex(BASE) for copy in row.get("copies", []))), None)
+    request = next((row for row in jobs if row["type"] == 4 and row.get("request") == COMMAND), None)
+    if (not list_job or not request or
+            not frame_job["host_us"] < list_job["host_us"] < request["host_us"] or
+            not any(row["host_us"] > frame_write["host_us"] and row["sha256"] == list_sha and
+                    _copy_matches(list_job, row, hex(BASE), LIST_BYTES, done) for row in writes)):
+        raise ValueError("Detector list differs from the successful queued DMA copy")
+
+    second_launch(trace, COMMAND, False)
     return dict(source=source, frame_sha256=frame_write["sha256"], list_sha256=list_sha,
                 graph_ids=graph_ids)
