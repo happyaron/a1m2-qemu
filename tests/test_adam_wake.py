@@ -51,3 +51,44 @@ class AdamWakeTests(unittest.TestCase):
             result = observe.events(log)
         self.assertEqual(result["wake"], [["wake_submit", None], ["wake_dispatch", 14],
                                           ["adam_resource_release", 38]])
+
+
+class AdamFrameTests(unittest.TestCase):
+    def setUp(self):
+        bank = 0x13000000
+        size = 640 * 360 * 2
+        row = observe.decode("adam_command_queue", [], [
+            3, 8, 0x68ae3b, 1, 0, 0, 0, 0x33000000, bank, size])
+        row["host_us"] = 3
+        samples = {"adam_command_queue": [row], "frame_job_result": [3],
+                   "frame_job_callback": [0], "frame_input": [
+                       {"frame_id": i, "planes": ["0x833000000"]} for i in (42, 43)]}
+        self.trace = {
+            "cp": {"samples": samples},
+            "prc_completions": [{"sequence": i, "base": "0x33000000"} for i in (1, 2)],
+            "prc_planes": [{"sequence": i, "base": "0x33000000", "host_us": i, "bytes": size,
+                            "sha256": str(i) * 64} for i in (1, 2)],
+            "adam_writes": [{"address": hex(bank), "bytes": size, "host_us": 4, "sha256": "2" * 64}],
+        }
+
+    def test_latest_buffer_is_the_only_eligible_source(self):
+        self.assertEqual(observe.first_adam_frame(self.trace)["frame_id"], 43)
+        self.trace["adam_writes"][0]["sha256"] = "1" * 64
+        self.assertIsNone(observe.first_adam_frame(self.trace))
+
+    def test_job_cannot_precede_plane(self):
+        self.trace["prc_planes"][1]["host_us"] = 4
+        self.assertIsNone(observe.first_adam_frame(self.trace))
+
+    def test_same_hash_cannot_replace_length_or_destination(self):
+        for key, value in (("bytes", 4), ("address", "0x13258000")):
+            write = dict(self.trace["adam_writes"][0], **{key: value})
+            with self.subTest(key=key):
+                self.assertIsNone(observe.first_adam_frame(dict(self.trace, adam_writes=[write])))
+
+    def test_copy_requires_matching_job_and_successful_callback(self):
+        samples = self.trace["cp"]["samples"]
+        for name, value in (("frame_job_result", 4), ("frame_job_callback", 8)):
+            with self.subTest(name=name):
+                bad = dict(samples, **{name: [value]})
+                self.assertIsNone(observe.first_adam_frame(dict(self.trace, cp={"samples": bad})))

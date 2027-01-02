@@ -13,10 +13,12 @@ import tempfile
 import time
 
 if __package__:
+    from . import adam_list
     from .adam_params import TRANSFER_SHA256
     from .idt import DIGEST as IDT_DIGEST
     from .prepare import ROOT, EMU, DEV
 else:
+    import adam_list
     from adam_params import TRANSFER_SHA256
     from idt import DIGEST as IDT_DIGEST
     from prepare import ROOT, EMU, DEV
@@ -92,6 +94,13 @@ CP = {
     "adam_resource_event": (0x153d4c,), "adam_command_queue": (0x68751e, 0, 28),
     "frame_job": (0x15ca18, 0, 2), "frame_job_result": (0x15ca1c,),
     "frame_job_callback": (0x68ae3a,), "driver_timeout": (0x153e4a,),
+    "adam_spi_cmd": (0x155b04, 1, 7), "adam_spi_result": (0x15597c,),
+    "adam_spi_start": (0x1636fc,), "adam_spi_header": (0x163860,),
+    "adam_spi_data": (0x16397c,), "adam_spi_status": (0x163d2c,),
+    "adam_spi_ready": (0x1642e8,), "adam_spi_dma": (0x68bc98,),
+    "adam_spi_timeout": (0x163f24,), "adam_spi_irq": (0x164624,),
+    "adam_spi_stage_irq": (0xc8df4c,), "adam_spi_fifo_irq": (0xc8df28,),
+    "adam_spi_pin": (0x1638b8,), "adam_spi_payload_return": (0x163bee,),
     "driver_salvage": (0x154822,),
     "driver_failed": (0x153832,), "driver_reply": (0x1539bc, 0, 14),
     "af_on_irq": (0xb76dec,), "af_on_level": (0xb76e08,),
@@ -318,6 +327,10 @@ def build():
 
 
 def decode(event, registers, words):
+    if event == "adam_spi_cmd" and len(words) == 7:
+        return [*words[4:7], 0]
+    if event == "adam_spi_result":
+        return registers[0]
     if event == "adam_resource_event":
         return registers[:2]
     if event in ("wake_queued", "wake_dispatch", "adam_resource_release",
@@ -649,6 +662,12 @@ def report(directory, run):
             for t, addr, n, sha in re.findall(
                 r"^adam-dma: host_us=(\d+) address=(0x[0-9a-f]+) bytes=(\d+) "
                 r"sha256=([0-9a-f]{64})$", log, re.M)]
+        result["adam_frame"] = first_adam_frame(result)
+        result["adam_spi"] = re.findall(r"^adam-ssi: (.+)$", log, re.M)
+        result["adam_pending"] = log.count("adam-stub: post-wake strobe, completion withheld")
+        first_list = directory / "adam-list.bin"
+        if first_list.exists():
+            result["adam_list"] = adam_list.decode(first_list.read_bytes(), result["adam_writes"][1:])
         if "cp-frame-events=" in cmd:
             result["frame_events"] = {
                 "initial_mask": int(re.search(r"cp-frame-events=(\d+)", cmd)[1]),
@@ -817,6 +836,74 @@ def require_wake(trace):
             trace["completion"][7:9] != ["P9.11 wake pulse", "P17.0 high wake=1"] or
             cp.get("wake") != WAKE_SEQUENCE):
         raise ValueError("Missing frame-triggered Adam wake pulse, interrupt or successful release")
+
+
+def first_adam_frame(trace):
+    """Match the first CP copy to the latest PRC write to its rotating source."""
+    samples = trace["cp"]["samples"]
+    if not trace["adam_writes"] or samples.get("frame_job_callback", [])[:1] != [0]:
+        return None
+    job = next((row for row in samples.get("adam_command_queue", [])
+                if row["type"] == 8 and row["callback"] == "0x68ae3b"), None)
+    if (not job or len(job.get("copies", [])) != 1 or
+            samples.get("frame_job_result", [])[:1] != [job["id"]]):
+        return None
+    copy = job["copies"][0]
+    write = trace["adam_writes"][0]
+    if (copy["adam"] not in ("0x13000000", "0x13258000") or
+            write["address"] != copy["adam"] or job["host_us"] > write["host_us"] or
+            copy["bytes"] != 640 * 360 * 2 or copy["bytes"] != write["bytes"]):
+        return None
+    plane = next((p for p in reversed(trace["prc_planes"])
+                  if p["base"] == copy["cp"] and p["host_us"] <= write["host_us"]), None)
+    if (not plane or plane["host_us"] > job["host_us"] or plane["bytes"] != copy["bytes"] or
+            plane["sha256"] != write["sha256"]):
+        return None
+    for row, frame in zip(trace["prc_completions"], samples.get("frame_input", [])):
+        if (row["sequence"] == plane["sequence"] and row["base"] == plane["base"] and
+                int(frame["planes"][0], 16) == 0x800000000 + int(copy["cp"], 16)):
+            return dict(copy, job=job["id"], sequence=plane["sequence"],
+                        frame_id=frame["frame_id"], sha256=write["sha256"])
+    return None
+
+
+def require_adam_frame(trace):
+    """Require a completed frame copy, independently of later graph execution."""
+    require_wake(trace)
+    require_prc(trace)
+    if not trace["adam_frame"]:
+        raise ValueError("Missing byte-matched PRC frame, Adam write or CP copy callback")
+
+
+def require_adam_command(trace):
+    """Prove submission of the first segmentation list, up to the launch strobe."""
+    require_adam_frame(trace)
+    cp = trace["cp"]
+    samples = cp["samples"]
+    jobs = samples["adam_command_queue"]
+    command = adam_list.COMMAND
+    request = next((job for job in jobs if job["type"] == 4), None)
+    info = trace.get("adam_list")
+    if (not info or info["source"] != trace["adam_frame"]["adam"] or
+            info["size"] != [640, 360] or info["pitch"] != 640 or info["graph"] != 5 or
+            info["inputs"] != [{"address": "0x104e0440", "bytes": 172800},
+                               {"address": "0x1050a740", "bytes": 57600}] or
+            info["inputs"][1] != info["output"] or info["result_size"] != [64, 36] or
+            not any(job["type"] == 13 and len(job.get("copies", [])) == 1 and
+                    job["copies"][0]["adam"] == info["result"] and
+                    job["copies"][0]["bytes"] == 64 * 36 for job in jobs)):
+        raise ValueError("Missing segmentation list, graph bindings or compact mask request")
+    if (not request or request["request"] != command or
+            samples.get("adam_spi_cmd", [])[:1] != [command] or trace["commands"][2:3] != [command]):
+        raise ValueError("Adam command differs between the CP queue, SSI driver and mailbox")
+    steps = ["frame_job_callback", "adam_spi_cmd", "adam_spi_start", "adam_spi_header",
+             "adam_spi_pin", "adam_spi_data", "adam_spi_stage_irq", "adam_spi_dma",
+             "adam_spi_fifo_irq", "adam_spi_status", "adam_spi_result"]
+    if ([name for name in cp["first_hits"] if name in steps] != steps or
+            cp["hits"]["adam_spi_irq"] < 3 or cp["hits"]["adam_spi_ready"] < 3 or
+            cp["hits"]["adam_strobe"] < 3 or samples.get("adam_spi_result", [])[:1] != [0] or
+            samples["adam_gpio_event"][:4] != [6, 6, 14, 6] or not trace["adam_pending"]):
+        raise ValueError("Missing SSI transfer, successful bus receipt or P0.6 launch")
 
 
 def require_af_keys(trace):
@@ -1157,6 +1244,10 @@ if __name__ == "__main__":
                       help="Require a matching SCU mode, native fixed notification and capture continuation")
     read.add_argument("--require-camcore", action="store_true",
                       help="Require repeated native L0 delivery without layer errors or a CP stop")
+    read.add_argument("--require-adam-command", action="store_true",
+                      help="Require the segmentation list, SSI transfer and launch strobe")
+    read.add_argument("--require-adam-frame", action="store_true",
+                      help="Require the CP frame copy and a byte-identical image in Adam RAM")
     read.add_argument("--require-wake", action="store_true",
                       help="Require Adam PowerDown and the first frame-triggered GPIO wake")
     read.add_argument("--require-prc", action="store_true",
@@ -1184,7 +1275,11 @@ if __name__ == "__main__":
             require_power_down(trace)
         elif options.require_load:
             require_load(trace)
-        if options.require_wake:
+        if options.require_adam_command:
+            require_adam_command(trace)
+        elif options.require_adam_frame:
+            require_adam_frame(trace)
+        elif options.require_wake:
             require_wake(trace)
         if options.require_frame_clock:
             require_frame_clock(trace)

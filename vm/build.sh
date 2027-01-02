@@ -16,7 +16,7 @@ export VM_DIR="$PWD/../../vm"
 # shellcheck disable=SC2016
 sed -e 's/^ninja -j.* qemu-system-aarch64$/ninja -j"$JOBS" qemu-system-aarch64/' \
     -e '/^mkdir -p "$SRC\/build"/i\
-(cd "$SRC" && cp "$VM_DIR/opd_grid.h" "$VM_DIR/opd_device.h" "$VM_DIR/camcore.h" "$VM_DIR/prc_device.h" "$VM_DIR/adam_io.h" hw/arm/ && \
+(cd "$SRC" && cp "$VM_DIR/opd_grid.h" "$VM_DIR/opd_device.h" "$VM_DIR/camcore.h" "$VM_DIR/prc_device.h" "$VM_DIR/adam_io.h" "$VM_DIR/adam_ssi.h" hw/arm/ && \
     for change in pcie-copy video-plane adam-window adam-completion af-keys frame-clock front-lens frame-feed opd-device dfs-clock camcore prc; do \
         patch -p1 -f < "$VM_DIR/$change.patch" || exit 1; \
     done) || exit 1\

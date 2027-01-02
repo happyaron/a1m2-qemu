@@ -3,6 +3,7 @@
  * Only the CP-to-Adam writes are implemented here. */
 static struct {
     uint32_t first, bytes, transfers;
+    bool captured;
     uint8_t frames[2 * 0x258000];
     uint8_t work[0x10757600 - 0x10496000];
 } cp_adam_io;
@@ -35,6 +36,17 @@ static void cp_adam_io_flush(void)
 
         error_printf("adam-dma: host_us=%" PRId64 " address=0x%x bytes=%u sha256=%s\n",
                      g_get_monotonic_time(), addr, bytes, sha);
+    }
+    /* The seventh segmentation transfer completes the first CP list.
+     * Keep its arguments private beside the optional execution trace. */
+    if (!cp_adam_io.captured && addr == 0x104e03e0 && bytes == 0x5c) {
+        const char *path = g_getenv("ILCE_VM_ADAM_LIST");
+        const uint8_t *list = cp_adam_io_at(0x104dfe00, 0x63c);
+
+        cp_adam_io.captured = true;
+        if (path && !g_file_set_contents(path, (const char *)list, 0x63c, NULL)) {
+            error_report("adam-dma: cannot save the first segmentation list");
+        }
     }
     cp_adam_io.bytes = 0;
 }
