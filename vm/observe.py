@@ -148,7 +148,7 @@ CP = {
     "opd_core1_ack": (0x8018de,), "opd_core2_ack": (0x8018f6,),
     "opd_wait_result": (0x3272c6,), "opd_job_result": (0x3296c4,),
     "opd_raw_status": (0x322a0c,),
-    "opd_grid_decode": (0x322ace,), "opd_grid_read": (0x366c5e,),
+    "opd_grid_decode": (0x322ace, 0, 99 * 3), "opd_grid_read": (0x366c5e,),
     "opd_output": (0x328c08,), "opd_staging": (0x328c5a,),
     "opd_decode": (0x322978, 2, 1), "opd_status": (0x322ab2,),
     "opd_copy": (0x328f08,), "opd_publish": (0x328f10,),
@@ -404,6 +404,8 @@ def decode(event, registers, words):
         return {"channel": registers[1], "address": hex(registers[2])}
     if event == "opd_decode" and words:
         return {"address": hex(registers[2]), "status": hex(words[0])}
+    if event == "opd_grid_decode" and len(words) == 99 * 3:
+        return {"output": hex(registers[0]), "sha256": sha256(pack("<297I", *words)).hexdigest()}
     if event in ("cam_step_request", "cam_step_acquire", "cam_step_primary", "cam_step_fallback",
                  "idt_update_lock", "idt_resource", "opd_status", "opd_publish",
                  "opd_core1_result", "opd_core2_result", "opd_core1_ack", "opd_core2_ack",
@@ -505,7 +507,7 @@ def events(path):
             totals[event] = int(number)
         if line.startswith("#"):
             continue
-        _, _, event, number, _, *raw = line.split()
+        host_us, _, event, number, _, *raw = line.split()
         if number == "1":
             order.append(event)
         if event in ("adam_strobe", "adam_gpio_irq", "power_down", "power_down_result",
@@ -531,6 +533,8 @@ def events(path):
                      "vd_cam_result") and int(number) <= 64:
             clock.append((event, int(number), *values[:2]))
         sample = decode(event, values[:4], values[4:])
+        if event == "opd_grid_decode" and sample is not None:
+            sample["host_us"] = int(host_us)
         if event in ("dfs_scu_request", "dfs_scu_start", "dfs_scu_compare", "dfs_scu_poll",
                      "dfs_notify", "dfs_command", "dfs_set_fixed", "dfs_continue"):
             row = (event, sample)
@@ -578,6 +582,7 @@ def report(directory, run):
         result["scripted_adam"] = "adam-stub-status=" in cmd
         log = (run / "cp/qemu.out").read_text(errors="replace")
         result["dfs_clock"] = "cp-dfs-clock=on" in cmd
+        result["camcore"] = "cp-camcore=on" in cmd
         result["cp_exception"] = cp_exception(run)
         result["cp_link_errors"] = re.findall(r"^a6700-cp-link: ERROR: (.*)$", log, re.M)
         result["loader1_writes"] = [
@@ -586,6 +591,8 @@ def report(directory, run):
                 r"^cp-loader1: write=(\d+) address=(0x[0-9a-f]+) bytes=(\d+)$", log, re.M)]
         result["frame_feed"] = feed_ticks(log)
         result["opd_completions"] = opd_completions(log)
+        result["opd_reads"] = opd_reads(result["opd_completions"],
+                                        result["cp"]["samples"].get("opd_grid_decode", []))
         if "cp-frame-events=" in cmd:
             result["frame_events"] = {
                 "initial_mask": int(re.search(r"cp-frame-events=(\d+)", cmd)[1]),
@@ -627,10 +634,32 @@ def feed_ticks(log):
 def opd_completions(log):
     """Device writes to raw stats RAM, before any firmware processing."""
     return [{"completed": int(number), "sequence": int(sequence),
-             "output": address, "sha256": digest}
-            for number, sequence, address, digest in re.findall(
+             "output": address, "sha256": digest, "host_us": int(host_us),
+             "masks": [int(first), int(second)]}
+            for number, sequence, address, digest, host_us, first, second in re.findall(
                 r"^cp-opd: completed=(\d+) sequence=(\d+) output=(0x[0-9a-f]+) "
-                r"sha256=([0-9a-f]{64})$", log, re.M)]
+                r"sha256=([0-9a-f]{64}) host_us=(\d+) masks=(\d+),(\d+)$", log, re.M)]
+
+
+def opd_reads(writes, reads):
+    """Match the last DMA to each decoded address while both logs are dense."""
+    latest = {}
+    matches = []
+    index = 0
+    for read in reads[:64]:
+        while index < len(writes) and writes[index]["host_us"] < read["host_us"]:
+            write = writes[index]
+            if write["completed"] != index + 1:
+                return matches
+            latest[write["output"]] = write
+            index += 1
+        if index >= 64:
+            break  # Subsequent device writes are sampled at powers of two.
+        write = latest.pop(read["output"], None)
+        if write and write["sha256"] == read["sha256"]:
+            matches.append({"completed": write["completed"], "sequence": write["sequence"],
+                            "output": read["output"], "sha256": read["sha256"]})
+    return matches
 
 
 def require_feed(trace, path):
@@ -811,6 +840,19 @@ def require_opd_job(trace):
     completed = trace.get("opd_completions", [])
     if not completed or completed[0]["completed"] != 1 or completed[0]["sequence"] == 0:
         raise ValueError("No first OPD grid write from a sensor frame")
+
+
+def require_opd_stream(trace):
+    """Require distinct metering data at the guest decoder on the moving input."""
+    require_opd_job(trace)
+    reads = trace["opd_reads"]
+    if len({row["sequence"] for row in reads}) < 2 or len({row["sha256"] for row in reads}) < 2:
+        raise ValueError("No distinct sensor frames matched at the native OPD decoder")
+    cp = trace["cp"]
+    steps = ["opd_grid_decode", "opd_copy", "opd_publish", "ec_seq_changed"]
+    if ([hit for hit in cp["first_hits"] if hit in steps] != steps or
+            any(cp["hits"].get(hit, 0) < 2 for hit in steps)):
+        raise ValueError("Missing native OPD publication or exposure sequence change")
 
 
 def require_mount(trace):
@@ -1017,6 +1059,8 @@ if __name__ == "__main__":
                       help="Require repeated native L0 delivery without layer errors or a CP stop")
     read.add_argument("--require-opd-job", action="store_true",
                       help="Require native OPD dispatch and a device grid write in --run")
+    read.add_argument("--require-opd-stream", action="store_true",
+                      help="Require distinct raw grids at CP decode and repeated publication")
     read.add_argument("--require-feed", type=Path, metavar="FILE",
                       help="Require native frame progress and matching first two RGB24 feed frames")
     read.add_argument("--require-mount", action="store_true",
@@ -1042,7 +1086,9 @@ if __name__ == "__main__":
             require_dfs(trace)
         if options.require_camcore:
             require_camcore(trace)
-        if options.require_opd_job:
+        if options.require_opd_stream:
+            require_opd_stream(trace)
+        elif options.require_opd_job:
             require_opd_job(trace)
         if options.require_feed:
             require_feed(trace, options.require_feed)

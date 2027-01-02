@@ -327,10 +327,10 @@ class FrameDeviceTests(unittest.TestCase):
                     qtest.writel(sa + 0xc, 2)
                     qtest.writel(sa + 0xc, 4)
 
-                def untouched():
+                def untouched(factor=0):
                     self.assertEqual(qtest.read(result, len(sentinel)), sentinel)
-                    self.assertEqual(qtest.readl(sa + 0x204), 0)
-                    self.assertEqual(qtest.readl(sa + 0x304), 0)
+                    self.assertEqual(qtest.readl(sa + 0x204), factor)
+                    self.assertEqual(qtest.readl(sa + 0x304), factor)
 
                 qtest.write(result, sentinel)
                 submit()  # No frame has been latched yet.
@@ -356,7 +356,7 @@ class FrameDeviceTests(unittest.TestCase):
                     qtest.write(result, sentinel)
                     submit()
                     qtest.step(99_999)
-                    untouched()
+                    untouched(factor=int(luma16 != 0))
                     qtest.step(1)
                     self.assertEqual(qtest.readl(sa + 0x10b8) & 0xffff, 0x1000)
                     expected = bytearray()
@@ -366,9 +366,12 @@ class FrameDeviceTests(unittest.TestCase):
                                 (y + 1) * 480 // 9 - y * 480 // 9)
                             expected.extend(pack("<III", count, 2 * count * luma16, 2 * luma16))
                     self.assertEqual(qtest.read(result, result_size), bytes(expected))
-                    self.assertEqual(opd_completions(qtest.logs())[-1], {
+                    write = opd_completions(qtest.logs())[-1]
+                    self.assertGreater(write.pop("host_us"), 0)
+                    self.assertEqual(write, {
                         "completed": 1 if not luma16 else 2,
                         "sequence": qtest.feed()[-1]["sequence"],
+                        "masks": [1, 1] if not luma16 else [0, 0],
                         "output": hex(result), "sha256": sha256(expected).hexdigest()})
                     self.assertEqual(qtest.readl(result + result_size), 0xa5a5a5a5)
                     self.assertEqual(qtest.readl(result - 4), 0x76543210)
@@ -377,12 +380,23 @@ class FrameDeviceTests(unittest.TestCase):
                         self.assertEqual(qtest.readl(factor), 1)
                         qtest.writel(factor, 2)
                         self.assertEqual(qtest.readl(factor), 1)
-                        qtest.writel(factor, 1)
-                        self.assertEqual(qtest.readl(factor), 0)
+                        if luma16:
+                            qtest.writel(factor, 1)
+                            self.assertEqual(qtest.readl(factor), 0)
                     if luma16 == 0:
                         qtest.writel(IIF + 0x48, 1)
                         qtest.step(PERIOD_NS)
                         self.assertEqual(qtest.feed()[-1]["index"], 1)
+                        # Either enabled bank holds off the next job. In
+                        # polling mode both factors can remain latched.
+                        for first, second in ((1, 0), (0, 1)):
+                            qtest.writel(sa + 0x208, first)
+                            qtest.writel(sa + 0x308, second)
+                            submit()
+                            qtest.step(100_000)
+                            self.assertEqual(qtest.read(result, result_size), bytes(expected))
+                            self.assertEqual(len(opd_completions(qtest.logs())), 1)
+                        qtest.writel(sa + 0x308, 0)
 
                 # Bad geometry, a displaced destination, and an MMIO destination fail closed.
                 for invalid in ("geometry", "destination", "mmio"):

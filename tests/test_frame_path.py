@@ -1,4 +1,5 @@
 """CP observations from synthetic probe records, independent of QEMU."""
+from hashlib import sha256
 from pathlib import Path
 import tempfile
 import unittest
@@ -121,6 +122,44 @@ class CameraProbeTests(unittest.TestCase):
         hits.remove("opd_submit")
         with self.assertRaisesRegex(ValueError, "submission"):
             observe.require_opd_job(trace)
+
+    def test_opd_decoder_hashes_the_full_raw_grid(self):
+        payload = [0x04030201] * (99 * 3)
+        read = observe.decode("opd_grid_decode", [0x2400, 0, 0, 0], payload)
+        self.assertEqual(read, {"output": "0x2400",
+                                "sha256": sha256(bytes([1, 2, 3, 4]) * 297).hexdigest()})
+        self.assertIsNone(observe.decode("opd_grid_decode", [0x2400, 0, 0, 0], payload[:-1]))
+
+    def test_opd_reads_require_matching_address_bytes_and_write_time(self):
+        a = {"output": "0xa000", "sha256": "blue"}
+        b = {"output": "0xb000", "sha256": "green"}
+        c = {"output": "0xa000", "sha256": "red"}
+        writes = [row | {"completed": i, "sequence": i + 9, "host_us": i * 10}
+                  for i, row in enumerate([a, b, c], 1)]
+        reads = [a | {"host_us": 9}, a | {"host_us": 11}, a | {"host_us": 12},
+                 b | {"host_us": 24}, c | {"host_us": 34}]
+        matches = observe.opd_reads(writes, reads)
+        self.assertEqual([m["sequence"] for m in matches], [10, 11, 12])
+        for row in (a, b | {"output": "0xa000"}, c | {"output": "0xb000"}):
+            self.assertEqual(observe.opd_reads(writes, [row | {"host_us": 36}]), [])
+        self.assertEqual(observe.opd_reads(writes[1:], reads), [])
+
+    def test_opd_stream_rejects_repeated_data_or_missing_exposure_progress(self):
+        hits = ["dfs_continue", "fdt_update", "idt_update", "idt_params_copy",
+                "idt_dispatch", "opd_process", "opd_submit", "opd_start_core1", "opd_start_core2",
+                "opd_grid_decode", "opd_copy", "opd_publish", "ec_seq_changed"]
+        trace = {"cp": {"first_hits": hits, "hits": dict.fromkeys(hits, 2)},
+                 "opd_completions": [{"completed": 1, "sequence": 27}],
+                 "opd_reads": [{"sequence": 27, "sha256": "blue"},
+                               {"sequence": 28, "sha256": "green"}]}
+        observe.require_opd_stream(trace)
+        for key in ("sha256", "sequence"):
+            with self.subTest(key), self.assertRaisesRegex(ValueError, "distinct"):
+                first, last = trace["opd_reads"]
+                observe.require_opd_stream(trace | {"opd_reads": [first, last | {key: first[key]}]})
+        trace["cp"]["hits"]["ec_seq_changed"] = 1
+        with self.assertRaisesRegex(ValueError, "publication"):
+            observe.require_opd_stream(trace)
 
     def test_pig_registration_and_acknowledgment_use_different_registers(self):
         arm = observe.decode("cam_pig_start_enable", [4, 0xf3410000, 0xc000000, 0], [])

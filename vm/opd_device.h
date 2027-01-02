@@ -14,6 +14,7 @@ static CpRegs *cp_sa_apb;
 static QEMUTimer *cp_opd_timer;
 static struct {
     uint32_t commands;
+    uint8_t mask[2];
     uint32_t param_word;
     uint32_t result_word;
     uint64_t sequence;
@@ -65,13 +66,14 @@ static void cp_opd_complete(void *opaque)
     cp_sa->factor[3] |= 1;
     cp_sa_update(cp_sa);
     ++cp_opd.completed;
-    if (cp_opd.completed <= 8 || is_power_of_2(cp_opd.completed)) {
+    if (cp_opd.completed <= 64 || is_power_of_2(cp_opd.completed)) {
         g_autofree char *hash = g_compute_checksum_for_data(
             G_CHECKSUM_SHA256, cp_opd.records, sizeof(cp_opd.records));
 
         error_printf("cp-opd: completed=%" PRIu64 " sequence=%" PRIu64
-                     " output=0x%" HWADDR_PRIx " sha256=%s\n",
-                     cp_opd.completed, cp_opd.sequence, output, hash);
+                     " output=0x%" HWADDR_PRIx " sha256=%s host_us=%" G_GINT64_FORMAT
+                     " masks=%u,%u\n", cp_opd.completed, cp_opd.sequence, output, hash,
+                     g_get_monotonic_time(), cp_opd.mask[0], cp_opd.mask[1]);
     }
 }
 
@@ -86,8 +88,18 @@ static void cp_opd_command(uint32_t bits)
         return;
     }
     cp_sa->regs->r[0x0c / 4] &= ~OPD_CORES;
-    if (timer_pending(cp_opd_timer) || cp_sa->factor[2] || cp_sa->factor[3]) {
+    if (timer_pending(cp_opd_timer)) {
         return;
+    }
+    /* In polling mode the CP reads +0x10b8 and resubmits without an
+     * interrupt acknowledgment. Keep masked factors latched for W1C. */
+    for (unsigned i = 0; i < 2; i++) {
+        unsigned bank = 2 + i;
+        cp_opd.mask[i] = cp_sa->regs->r[(cp_sa_bank[bank] + 8) / 4];
+        if (cp_sa->factor[bank] & cp_opd.mask[i]) {
+            cp_opd.commands = 0;
+            return;
+        }
     }
     apb = cp_sa_apb->r;
     if (!(cp_sa->regs->r[0] & 1) || !s->frame_sequence ||
