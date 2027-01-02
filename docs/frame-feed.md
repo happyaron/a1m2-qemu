@@ -183,7 +183,7 @@ vm/session.sh --adam --trace key SHUTTER_HALF --hold 3 --settle 2
 vm/session.sh --adam --trace stop
 vm/session.sh status
 python3 -B vm/observe.py report "$trace_dir" --run "$run_dir" \
-  --require-af-keys --require-mount --require-idt --require-dfs --require-prc \
+  --require-af-keys --require-mount --require-idt --require-dfs --require-adam-command \
   --require-opd-stream --require-feed private/pair.rgb > private/prc-report.json
 ```
 
@@ -201,6 +201,24 @@ python3 -B vm/observe.py report "$trace_dir" --run "$run_dir" \
 
 [COMPUTED] The first four callbacks reached `frame_input` and `frame_enqueue`. An AP transfer to `0xfe0b3300` then stopped the link. Both the CP window table at `0xd88a60` and `DmmCfg.bin` at `0x17c` identify the first 5 MiB window at `0xfe000000`. Writes to either upper window now require the full transfer to fit in one directly writable RAM region. The link rejects transfers in the gap between them.
 
-[COMPUTED] With both windows available, the stock run recorded 181 PRC callbacks and 181 native frame inputs. All 56 queue attempts returned 1. The other 125 inputs followed the frame release path. The firmware dispatched one Adam wake request, received zero wake interrupts and entered timeout recovery once. There was no CP exception or link error. Both AF buttons reached the guest. This run used the default shooting settings and a moving square. No bird-eye submission was observed.
+[COMPUTED] Before the paired wake model was added, the stock run with both windows available recorded 181 PRC callbacks and 181 native frame inputs. All 56 queue attempts returned 1. The other 125 inputs followed the frame release path. The firmware dispatched one Adam wake request, received zero wake interrupts and entered timeout recovery once. There was no CP exception or link error. Both AF buttons reached the guest. This run used the default shooting settings and a moving square. No bird-eye submission was observed.
 
-`--require-prc` includes the CamCore check, requires repeated guest interrupt delivery and queue acceptance, and compares up to eight initial PRC writes against the native plane addresses, sizes and pitches. Inspect `wake_submit`, `wake_irq`, `driver_timeout`, `driver_salvage` and `bed_submit` separately. The isolated Adam wake replay supplies its own GPIO pulse. The next step is to trace the wake signal from the CP output to the Adam input and the return interrupt in the paired VM.
+`--require-prc` includes the CamCore check, requires repeated guest interrupt delivery and queue acceptance, and compares up to eight initial PRC writes against the native plane addresses, sizes and pitches.
+
+## First Adam command
+
+[COMPUTED] In the stock 4.00 Movie P run with a moving square, the CP received 215 native frame inputs. It accepted 57 queue entries and released 158 frames. A single frame reached Adam. Both AF key handlers ran. The trace ended without a CP exception or link error. The driver timed out once after launching segmentation, with recovery argument 4. No bird-eye submission occurred.
+
+Use the `--adam --trace` profile and the report command above. The observer offers three increasingly strict checks.
+
+| Check | Required evidence |
+| --- | --- |
+| `--require-wake` | A successful PowerDown, first frame enqueue, request 14, P9.11 pulse, third P17.0 interrupt, successful event and release of resource `0x26` |
+| `--require-adam-frame` | Wake and PRC checks, a type 8 copy from the guest's first plane, matching job ID and callback status 0, and matching SHA-256 over all 460,800 bytes |
+| `--require-adam-command` | Frame check, all seven list transfers, matching graph bindings and result request, command agreement between the queue, driver and mailbox, SSI interrupts, successful bus receipt and P0.6 strobe |
+
+[COMPUTED] Frame sequence 1621 used CP address `0x33efba00`, exposed through the alias `0x833efba00` in the frame descriptor. Job 3 sent the 640 × 360 plane to `0x13000000`. The match uses the most recent preceding write to that source. This matters when PRC reuses a buffer. The [Adam RAM model](../vm/adam_io.h) covers two frame banks of `0x258000` bytes each and the adjacent work allocations in `[0x10496000, 0x10757600)`. The input pixel format remains a modeling assumption.
+
+[COMPUTED] The CP uses OctalSPI for the frame and list writes. It then uses SSI0 at `0xf101c000` to deliver the execute command. The [SSI model](../vm/adam_ssi.h) handles three P0.7 requests and corresponding GPIO4 interrupts at INTID `0x124`. DMA channel 9 stages 16 bytes at `0xf6001800`. Channel 3 transfers them to the SSI FIFO. The CP receives INTIDs `0x183` and `0x17d`, reads a 16-byte bus receipt and strobes P0.6. The emulated ready delay is 20 µs. The register model covers this observed command path only.
+
+The command is `[0, 0x104dfe00, 0x550, 0]`. The seven separately aligned parameter transfers span `0x63c` bytes. The observer checks each written span against the private `adam-list.bin` in the trace directory. Treat that file as private firmware-derived material. The model leaves the command pending and supplies no graph result or completion interrupt. See the [standalone replay](recognition.md#replay-the-first-segmentation-command) for the next observable step.

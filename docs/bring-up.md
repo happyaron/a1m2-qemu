@@ -21,7 +21,7 @@ The VM uses disk snapshots and disables guest networking by default. Generated w
 1. [Window emulation](../vm/adam-window.patch) records the application, archive and parameter transfers and the CP command. [Synthetic polling](../vm/adam.status) supplies boot readiness.
 2. [Offline replay](../vm/native_adam.py) rebuilds the request, checks hashes and runs the original loader in Unicorn. At the graph creation boundary a separate host process imports each graph and creates an OpenVX node. Success here does not establish simultaneous device memory capacity.
 3. The [completion device](../vm/adam-completion.patch) compares live hashes and commands with the local reply fixture. It withholds a mismatched reply. The interrupt mapping and 1 ms virtual delay are modeling choices.
-4. [Power replay](../vm/adam_power.py) uses parameters reconstructed from backup records. The CP takes a second interrupt after the modeled PowerDown completion. The isolated wake experiment supplies its own pulse.
+4. [Power replay](../vm/adam_power.py) uses parameters reconstructed from backup records. The CP takes a second interrupt after the modeled PowerDown completion. The standalone replay supplies a GPIO 3.0 pulse. The paired device waits for the guest to pulse P9.11, then uses the recorded wake status and raises P17.0.
 
 The [observer](../vm/observe.c) reads guest execution and memory. The device models supply responses. A successful report establishes the specific handshake checked by the probes. It does not show that the paired application ran a graph on a camera NPU.
 
@@ -35,7 +35,7 @@ The [observer](../vm/observe.c) reads guest execution and memory. The device mod
 
 [COMPUTED] The [stock frame-feed experiment](frame-feed.md#dfs-readiness-check) confirmed ongoing source ticks in Movie P. With the original clock controller the capture task returned early in DFS state 1. [Modeling clock readback](frame-feed.md#clock-readback) allowed the stock guest to send command 4, store state 2 and proceed to FDT and IDT updates. Use `--require-dfs` to check this path and `--require-opd-job` for a subsequent measurement. Each check applies only to its own stage. The camera-step enable belongs to an adjustment path and is insufficient evidence of preview readiness.
 
-[COMPUTED] The [CamCore model](frame-feed.md#camcore-frame-events) now allows the same guest to finish the transition. The [PRC0 experiment](frame-feed.md#native-frame-queue) reaches the native frame queue. A subsequent Adam wake request timed out in the paired VM. The separate GPIO replay above supplies its own pulse and cannot establish that the paired wake path works.
+[COMPUTED] The [CamCore model](frame-feed.md#camcore-frame-events) now allows the same guest to finish the transition. The [PRC0 experiment](frame-feed.md#native-frame-queue) reaches the native frame queue. With the wake model and [SSI0](../vm/adam_ssi.h) enabled, the guest copies a frame and sends its [first segmentation list](frame-feed.md#first-adam-command). The driver now times out after launching that job. The paired VM has no inference backend for the list.
 
 ## Adapting this to another body
 
