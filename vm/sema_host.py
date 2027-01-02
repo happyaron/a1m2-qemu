@@ -1,4 +1,4 @@
-"""Run the unchanged ILCE-1M2 4.00 segmentation graph in the 6.4.14 simulator."""
+"""Run the unchanged ILCE-1M2 4.00 segmentation and scene graphs in the 6.4.14 simulator."""
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -29,20 +29,30 @@ def build_simulator(directory):
 
 
 def simulate(exe, graph, image, prior):
-    if sha256(graph).hexdigest() != SLOTS[5]["sha256"]:
-        raise ValueError("Expected byte-identical stock slot 5")
-    if (len(image), len(prior)) != (3 * PIXELS, PIXELS):
-        raise ValueError("Expected planar RGB and a 320x180 mask")
+    return run_stock(exe, 5, graph, (image, prior), (3 * PIXELS, PIXELS), PIXELS)
+
+
+def simulate_scene(exe, graph, image):
+    return run_stock(exe, 4, graph, (image,), (224 * 224 * 3,), 13)
+
+
+def run_stock(exe, slot, graph, inputs, lengths, output_size):
+    if sha256(graph).hexdigest() != SLOTS[slot]["sha256"]:
+        raise ValueError(f"Expected byte-identical stock slot {slot}")
+    if tuple(map(len, inputs)) != lengths:
+        raise ValueError(f"Incorrect slot {slot} input sizes")
     env = dict(LD_LIBRARY_PATH=str(SDK / "lib"), VIVANTE_SDK_DIR=str(SDK),
                VSIMULATOR_CONFIG="VIP9000NANODI_PID0XD4")
     with tempfile.TemporaryDirectory(dir=exe.parent) as directory:
         work = Path(directory)
         (work / "stock.nb").write_bytes(graph)
-        (work / "rgb.raw").write_bytes(image)
-        (work / "mask.raw").write_bytes(prior)
-        subprocess.run([exe, "stock.nb", "rgb.raw", "mask.raw"], cwd=work, env=env,
+        names = []
+        for index, tensor in enumerate(inputs):
+            names.append(f"input_{index}.raw")
+            (work / names[-1]).write_bytes(tensor)
+        subprocess.run([exe, "stock.nb", *names], cwd=work, env=env,
                        stdout=subprocess.PIPE, check=True, timeout=300)
         result = (work / "output_00.raw").read_bytes()
-        if len(result) != PIXELS or result == b"\x5a" * PIXELS:
-            raise ValueError("Missing or incomplete segmentation output")
+        if len(result) != output_size or result == b"\x5a" * output_size:
+            raise ValueError(f"Missing or incomplete slot {slot} output")
         return result

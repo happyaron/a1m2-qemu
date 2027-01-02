@@ -71,16 +71,20 @@ class SegmentationNetwork(AdamNetwork):
 
 
 class SegmentationMachine(PowerMachine):
+    list_base = adam_list.BASE
+    completion_level = 0
+    operations = 6
+
     def __init__(self, data, exe, source):
         super().__init__(adam_params.parameters())
         self.stages = []
         self.exe = exe
         self.source = source
-        self.cpu.mem_map(0x104d0000, 0x90000)
+        self.cpu.mem_map(0x10496000, 0x10560000 - 0x10496000)
         self.cpu.mem_map(0x13000000, 0x4b0000)
         self.cpu.mem_map(0x0ff00000, 0x100000)
         self.cpu.mem_map(0x03002000, 0x2000)
-        self.cpu.mem_write(adam_list.BASE, data)
+        self.cpu.mem_write(self.list_base, data)
         for entry in self.words(0x0fe93140, 15):
             self.call(entry)
         self.call(HIF_CONSTRUCTOR, HIF)
@@ -158,7 +162,8 @@ class SegmentationMachine(PowerMachine):
 
     def submit(self, command):
         self.call(0x0fe1de34)
-        self.gpio[0x410] = 0x80  # P17.0 was high after wake.
+        # The first command starts high after wake. Each completion toggles P17.0.
+        self.gpio[0x410] = (1 - self.completion_level) << 7
         self.cpu.mem_write(HIF + 0x230, pack("<4I", 1, 2, 3, 1))
         self.cpu.mem_write(adam.COMMAND, pack("<4I", *command))
         self.queues[1].append(pack("<I", 0))
@@ -169,10 +174,29 @@ class SegmentationMachine(PowerMachine):
         self.queues[1].append(completion)
         self.run_until_blocked(HIF_TASK)
         ack = list(self.words(adam.COMMAND, 4))
-        if (ack != [*command[:3], 1] or self.edges != [0] or
-                self.cache[-1] != [adam.COMMAND, 16, 1, 2] or len(self.stages) != 6):
-            raise ValueError("Missing Adam mask processing, mailbox clean or falling GPIO edge")
+        if (ack != [*command[:3], 1] or self.edges != [self.completion_level] or
+                self.cache[-1] != [adam.COMMAND, 16, 1, 2] or len(self.stages) != self.operations):
+            raise ValueError("Missing Adam image operation, mailbox clean or GPIO edge")
         return ack
+
+
+def stock_graph(trace, index):
+    slot = SLOTS[index]
+    record, = (g for g in trace["requests"][0]["graphs"] if g["id"] == index)
+    with (adam.DEV / "nflasha15_unpacked" / adam.NAB.lstrip("/")).open("rb") as nab:
+        nab.seek(slot["start"])
+        graph = nab.read(slot["size"])
+    if (record["address"] != adam.NB_BASE + slot["start"] or record["size"] != len(graph) or
+            record["sha256"] != slot["sha256"] or sha256(graph).hexdigest() != slot["sha256"]):
+        raise ValueError(f"Expected the stock graph {index} transfer")
+    return graph, bytes.fromhex(record["sha256"])
+
+
+def write_reply(path, magic, list_sha, graph_sha, command, ack, frame_sha, result):
+    header = pack("<8s32s32s4I4I32s32s", magic, list_sha, graph_sha, *command, *ack,
+                  frame_sha, sha256(result).digest())
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+        out.write(header + result)
 
 
 def replay(trace, data, *, frame=None, exe=None, reply=None):
@@ -180,14 +204,7 @@ def replay(trace, data, *, frame=None, exe=None, reply=None):
     info = adam_list.decode(data, trace["adam_writes"][1:])
     if info != trace["adam_list"] or trace["firmware"]["cpapp-b.bin"] != CP_SHA256:
         raise ValueError("Expected the verified 4.00 CP list")
-    slot = SLOTS[5]
-    record, = (g for g in trace["requests"][0]["graphs"] if g["id"] == 5)
-    with (adam.DEV / "nflasha15_unpacked" / adam.NAB.lstrip("/")).open("rb") as nab:
-        nab.seek(slot["start"])
-        graph = nab.read(slot["size"])
-    if (record["address"] != adam.NB_BASE + slot["start"] or record["size"] != len(graph) or
-            record["sha256"] != slot["sha256"] or sha256(graph).hexdigest() != slot["sha256"]):
-        raise ValueError("Expected the stock graph 5 transfer")
+    graph, graph_sha = stock_graph(trace, 5)
     machine = SegmentationMachine(data, exe, int(info["source"], 16))
     if exe is not None:
         if len(frame) != sema_frame.LEVEL0_BYTES or int(info["result"], 16) != RESULT:
@@ -206,7 +223,7 @@ def replay(trace, data, *, frame=None, exe=None, reply=None):
             or machine.stages[0]["source"] != info["source"]):
         raise ValueError("Native Adam bindings or preprocessing differ from the CP list")
     report = dict(graph=network.graph, stages=machine.stages, inputs=info["inputs"], output=output,
-                  graph_sha256=record["sha256"], list_sha256=sha256(data).hexdigest(),
+                  graph_sha256=graph_sha.hex(), list_sha256=sha256(data).hexdigest(),
                   pixel_processing=exe is not None, inference=ack is not None)
     if ack is None:
         return dict(report, stopped_at="vip_run_network")
@@ -214,11 +231,8 @@ def replay(trace, data, *, frame=None, exe=None, reply=None):
     frame_sha = sha256(frame).digest()
     result_sha = sha256(compact).digest()
     if reply:
-        # The paired device compares all four digests and the actual command.
-        fixture = pack("<8s32s32s4I4I32s32s", b"SEMA0001", sha256(data).digest(),
-                       sha256(graph).digest(), *trace["commands"][2], *ack, frame_sha, result_sha)
-        with os.fdopen(os.open(reply, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
-            out.write(fixture + compact)
+        write_reply(reply, b"SEMA0001", sha256(data).digest(), graph_sha, trace["commands"][2],
+                    ack, frame_sha, compact)
     return dict(report, stopped_at="hif_completion", frame_sha256=frame_sha.hex(),
                 matches_capture=frame_sha.hex() == trace["adam_writes"][0]["sha256"],
                 input_sha256=network.input_hashes, mask_sha256=sha256(network.mask).hexdigest(),

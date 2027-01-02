@@ -50,24 +50,24 @@ def resize_uyvy(frame: bytes) -> bytes:
     return bytes(output)
 
 
-def planar_rgb(scaled: bytes) -> bytes:
+def planar_rgb(scaled: bytes, pixels=PIXELS) -> bytes:
     """Apply the observed matrix into contiguous R, G, B byte planes.
 
     Assume subtractive chroma offsets, round-to-nearest with ties upward,
     then saturate to 0..255. The matrix has unity luma gain and no Y offset.
     Producer black/white Y=16/235 remain RGB=16/235 for neutral chroma.
     """
-    if len(scaled) != PIXELS * 2:
-        raise ValueError("Expected exactly 320x180 packed UYVY bytes")
-    output = bytearray(PIXELS * 3)
-    for pair in range(PIXELS // 2):
+    if len(scaled) != pixels * 2:
+        raise ValueError(f"Expected {pixels} packed UYVY pixels")
+    output = bytearray(pixels * 3)
+    for pair in range(pixels // 2):
         source = pair * 4
         u, v = scaled[source] - 128, scaled[source + 2] - 128
         for plane, (cy, cu, cv) in enumerate(RGB_MATRIX_Q11):
             chroma = cu * u + cv * v
             for pixel, y in enumerate((scaled[source + 1], scaled[source + 3])):
                 value = (cy * y + chroma + 1024) >> 11
-                output[plane * PIXELS + pair * 2 + pixel] = min(255, max(0, value))
+                output[plane * pixels + pair * 2 + pixel] = min(255, max(0, value))
     return bytes(output)
 
 
