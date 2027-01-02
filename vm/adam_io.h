@@ -1,6 +1,7 @@
 /* ILCE-1M2 CP 4.00. Two frame buffers (0x15deda, 0x15def2) and the
  * contiguous working allocations for IDs 5, 4, 1, 2 (0x154bc8).
  * Only the CP-to-Adam writes are implemented here. */
+#define CP_ADAM_EMPTY_LIST 0x0ff00000
 #define CP_ADAM_SCENE_LIST 0x10496000
 #define CP_ADAM_SCENE_LIST_SIZE 0x4d0
 #define CP_ADAM_SEMA_FRAME_SIZE 0x70800
@@ -9,7 +10,9 @@
 
 static struct {
     uint32_t first, bytes, transfers, sema_source;
-    bool captured, scene_captured, detector_captured;
+    uint32_t eye_list, eye_params;
+    uint8_t empty[12];
+    bool empty_written, captured, scene_captured, detector_captured;
     uint8_t frames[2 * 0x258000];
     uint8_t work[0x10757600 - 0x10496000];
 } cp_adam_io;
@@ -20,6 +23,10 @@ static uint8_t *cp_adam_io_at(uint32_t addr, size_t size)
 
     if (off < sizeof(cp_adam_io.frames) && size <= sizeof(cp_adam_io.frames) - off) {
         return cp_adam_io.frames + off;
+    }
+    off = addr - CP_ADAM_EMPTY_LIST;
+    if (off < sizeof(cp_adam_io.empty) && size <= sizeof(cp_adam_io.empty) - off) {
+        return cp_adam_io.empty + off;
     }
     off = addr - 0x10496000;
     if (off < sizeof(cp_adam_io.work) && size <= sizeof(cp_adam_io.work) - off) {
@@ -38,6 +45,17 @@ static void cp_adam_io_flush(void)
     cp_adam_io.transfers++;
     if ((addr == 0x13000000 || addr == 0x13258000) && bytes == CP_ADAM_SEMA_FRAME_SIZE) {
         cp_adam_io.sema_source = addr;
+        cp_adam_io.empty_written = false;
+        cp_adam_io.eye_list = cp_adam_io.eye_params = 0;
+    }
+    if (addr == CP_ADAM_EMPTY_LIST && bytes == sizeof(cp_adam_io.empty)) {
+        cp_adam_io.empty_written = true;
+    }
+    if ((addr == 0x10752600 || addr == 0x10752780) && bytes == 0x180) {
+        cp_adam_io.eye_list = addr;
+    }
+    if (addr == 0x10752900 && bytes == 0x2640) {
+        cp_adam_io.eye_params = addr;
     }
     if (cp_adam_io.transfers <= 64 || is_power_of_2(cp_adam_io.transfers)) {
         const uint8_t *src = cp_adam_io_at(addr, bytes);

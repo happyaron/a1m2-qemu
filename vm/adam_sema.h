@@ -1,4 +1,4 @@
-/* One replay per command for the first frame. The SHA-256 values identify
+/* One replay per matching command. The SHA-256 values identify
  * stock slot spans in prepare.py. Each record carries a native completion. */
 typedef struct CpAdamJob {
     const char *magic, *name, *sha;
@@ -6,11 +6,14 @@ typedef struct CpAdamJob {
     uint32_t list, bytes, command_size, source_offset, result, result_size;
 } CpAdamJob;
 
+enum { JOB_SEMA, JOB_SCENE, JOB_XED, JOB_EMPTY };
 static const CpAdamJob cp_adam_jobs[] = {
-    { "SEMA0001", "sema", "b83620bfbf0e695768043cc59be3aa4fcee034445e45e8925b681a1ae12fa1f6",
+    [JOB_SEMA] = { "SEMA0001", "sema", "b83620bfbf0e695768043cc59be3aa4fcee034445e45e8925b681a1ae12fa1f6",
       4058320, 2546112, CP_ADAM_SEMA_LIST, CP_ADAM_SEMA_LIST_SIZE, 0x550, 0xa4, 0x10518840, 0x900 },
-    { "SCENE001", "scene", "b9eb3cde08eeaa6319dbcdc1926639deab4994e5ef33e8a1ce9d5a0402aa396c",
+    [JOB_SCENE] = { "SCENE001", "scene", "b9eb3cde08eeaa6319dbcdc1926639deab4994e5ef33e8a1ce9d5a0402aa396c",
       1786160, 2272128, CP_ADAM_SCENE_LIST, CP_ADAM_SCENE_LIST_SIZE, 0x4d0, 0x78, 0x104dfcd0, 64 },
+    [JOB_XED] = { "BIRDXED1", "xed", "42f735d7b31471fe811e6cfbf2e49104be59d1e0a3f17879175cab4dfd619ea4",
+      9179216, 1808960, 0x10752600, 0x180, 0x180, 0x64, 0x0fff0000, 0x520 },
 };
 
 typedef struct CpAdamReplay {
@@ -19,9 +22,13 @@ typedef struct CpAdamReplay {
 } CpAdamReplay;
 
 static GPtrArray *cp_adam_replays;
+static CpAdamReplay cp_adam_empty;
 
 static const CpAdamReplay *cp_adam_current(void)
 {
+    if (cp_adam.step == JOB_EMPTY) {
+        return &cp_adam_empty;
+    }
     return g_ptr_array_index(cp_adam_replays, cp_adam.sema_record);
 }
 
@@ -54,42 +61,51 @@ static void cp_adam_sema_load(const char *path)
     }
 }
 
-static bool cp_adam_sema_launch(void)
+/* Optional synchronous host simulation. All arguments are local launcher
+ * paths. The guest contributes only fixed-length data buffers. Keep the
+ * command and result beside the trace for reproducibility. */
+static bool cp_adam_run_xed(const uint8_t *list, const uint8_t *params, const uint8_t *frame)
 {
-    const CpAdamJob *job;
-    const uint8_t *list, *frame;
-    uint32_t source = cp_adam_io.sema_source;
-    uint8_t frame_sha[32], list_sha[32], graph_sha[32];
-    char digest[65];
+    g_autofree char *dir = g_build_filename(g_getenv("ILCE_VM_ADAM_TRANSFERS"), "xed-XXXXXX", NULL);
+    g_autofree char *request = NULL;
+    g_autofree char *reply = NULL;
+    g_autofree char *data = NULL;
+    g_autoptr(GByteArray) payload = g_byte_array_new();
+    GError *error = NULL;
+    gsize len;
+    int status;
+    char *args[] = { "python3", "-B", (char *)g_getenv("ILCE_VM_XED_WORKER"), "--request", dir, NULL };
 
-    if (!cp_adam_replays || cp_adam.sema_phase != SEMA_FIRST) {
+    if (!g_mkdtemp(dir)) {
+        error_report("adam-worker: could not create private capture");
         return false;
     }
-    cp_adam.sema_phase = SEMA_USED;
-    job = &cp_adam_jobs[cp_adam.step];
-    list = cp_adam_io_at(job->list, job->bytes);
-    frame = cp_adam_io_at(source, CP_ADAM_SEMA_FRAME_SIZE);
-    if (cp_adam.reply_pending || cp_adam.reply_ready || cp_adam.read_base ||
-        cp_adam.done_level != (cp_adam.step == 0) || !adam_ssi.receipt_ready ||
-        !(cp_adam.step ? cp_adam_io.scene_captured : cp_adam_io.captured) ||
-        !frame || source != ldl_le_p(list + job->source_offset) ||
-        ldl_le_p(cp_adam_fe) || ldl_le_p(cp_adam_fe + 4) != job->list ||
-        ldl_le_p(cp_adam_fe + 8) != job->command_size || ldl_le_p(cp_adam_fe + 12)) {
-        fprintf(stderr, "adam-%s: incompatible launch\n", job->name);
+    request = g_build_filename(dir, "request.bin", NULL);
+    reply = g_build_filename(dir, "result.reply", NULL);
+    g_byte_array_append(payload, list, 0x180);
+    g_byte_array_append(payload, params, 0x2640);
+    g_byte_array_append(payload, frame, CP_ADAM_SEMA_FRAME_SIZE);
+    fprintf(stderr, "adam-worker: processing %s\n", dir);
+    if (!g_file_set_contents(request, (char *)payload->data, payload->len, &error) ||
+        !g_spawn_sync(NULL, args, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, &status, &error) ||
+        !g_spawn_check_wait_status(status, &error) ||
+        !g_file_get_contents(reply, &data, &len, &error)) {
+        error_report("adam-worker: %s", error->message);
+        g_error_free(error);
         return false;
     }
+    if (len != sizeof(CpAdamReplay) + cp_adam_jobs[JOB_XED].result_size) {
+        return false;
+    }
+    g_ptr_array_add(cp_adam_replays, g_steal_pointer(&data));
+    return true;
+}
 
-    cp_adam_sha256(cp_adam_nb + job->slot_offset, job->slot_size, graph_sha);
-    for (size_t i = 0; i < 32; i++) {
-        snprintf(digest + i * 2, 3, "%02x", graph_sha[i]);
-    }
-    if (strcmp(digest, job->sha)) {
-        fprintf(stderr, "adam-%s: wrong stock graph\n", job->name);
-        return false;
-    }
-    cp_adam_sha256(frame, CP_ADAM_SEMA_FRAME_SIZE, frame_sha);
-    cp_adam_sha256(list, job->bytes, list_sha);
-    for (size_t i = 0; i < cp_adam_replays->len; i++) {
+static bool cp_adam_match_job(const CpAdamJob *job, const uint8_t *frame,
+                              const uint8_t *frame_sha, const uint8_t *list_sha,
+                              const uint8_t *graph_sha, size_t first)
+{
+    for (size_t i = first; i < cp_adam_replays->len; i++) {
         const CpAdamReplay *r = g_ptr_array_index(cp_adam_replays, i);
 
         if (!memcmp(r->magic, job->magic, 8) && !memcmp(r->command, cp_adam_fe, 16) &&
@@ -105,6 +121,95 @@ static bool cp_adam_sema_launch(void)
             cp_adam.sema_record = i;
             cp_adam.sema_phase = SEMA_PENDING;
             fprintf(stderr, "adam-%s: matched frame=%s result=%s\n", job->name, frame_hex, result_hex);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool cp_adam_sema_launch(void)
+{
+    const CpAdamJob *job;
+    const uint8_t *list, *frame, *params;
+    uint32_t address = ldl_le_p(cp_adam_fe + 4);
+    uint32_t source = cp_adam_io.sema_source;
+    uint8_t frame_sha[32], list_sha[32], graph_sha[32];
+    char digest[65];
+
+    if (!cp_adam_replays || cp_adam.sema_phase != SEMA_FIRST) {
+        return false;
+    }
+    cp_adam.sema_phase = SEMA_USED;
+    if (cp_adam.reply_pending || cp_adam.reply_ready || cp_adam.read_base ||
+        !adam_ssi.receipt_ready || ldl_le_p(cp_adam_fe) || ldl_le_p(cp_adam_fe + 12)) {
+        return false;
+    }
+    /* CP copies the twelve zero bytes at 0xd007c0 when it has no work.
+     * The native HIF worker cleans the mailbox and toggles completion
+     * without a graph run or result DMA. */
+    if (cp_adam.step == JOB_SEMA && cp_adam.scene_down && cp_adam_io.empty_written &&
+        address == CP_ADAM_EMPTY_LIST && ldl_le_p(cp_adam_fe + 8) == 12 &&
+        !memcmp(cp_adam_io.empty, (uint8_t[12]){ 0 }, 12)) {
+        memcpy(cp_adam_empty.ack, cp_adam_fe, 12);
+        stl_le_p(cp_adam_empty.ack + 12, 1);
+        cp_adam.step = JOB_EMPTY;
+        cp_adam.sema_phase = SEMA_PENDING;
+        return true;
+    }
+    /* A fresh wake starts with segmentation or a keypoint request.
+     * The CP may queue the next scene upload before reading this result. */
+    if (cp_adam.step == JOB_SEMA && cp_adam.scene_down &&
+        cp_adam_io.eye_list && address == cp_adam_io.eye_list) {
+        cp_adam.step = JOB_XED;
+    }
+    job = &cp_adam_jobs[cp_adam.step];
+    list = cp_adam_io_at(address, job->bytes);
+    params = list;
+    if (cp_adam.step == JOB_XED) {
+        params = cp_adam_io_at(cp_adam_io.eye_params, 0x2640);
+        if (!params || ldl_le_p(list + 8) != cp_adam_io.eye_params) {
+            return false;
+        }
+    } else if (address != job->list ||
+               !(cp_adam.step == JOB_SCENE ? cp_adam_io.scene_captured : cp_adam_io.captured)) {
+        return false;
+    }
+    frame = cp_adam_io_at(source, CP_ADAM_SEMA_FRAME_SIZE);
+    if (!frame || source != ldl_le_p(params + job->source_offset) ||
+        ldl_le_p(cp_adam_fe + 8) != job->command_size) {
+        fprintf(stderr, "adam-%s: incompatible launch\n", job->name);
+        return false;
+    }
+
+    cp_adam_sha256(cp_adam_nb + job->slot_offset, job->slot_size, graph_sha);
+    for (size_t i = 0; i < 32; i++) {
+        snprintf(digest + i * 2, 3, "%02x", graph_sha[i]);
+    }
+    if (strcmp(digest, job->sha)) {
+        fprintf(stderr, "adam-%s: wrong stock graph\n", job->name);
+        return false;
+    }
+    cp_adam_sha256(frame, CP_ADAM_SEMA_FRAME_SIZE, frame_sha);
+    if (cp_adam.step == JOB_XED) {
+        /* Bind both discontiguous writes, including padding and crop coordinates. */
+        g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
+        gsize n = sizeof(list_sha);
+
+        g_checksum_update(sum, list, job->bytes);
+        g_checksum_update(sum, params, 0x2640);
+        g_checksum_get_digest(sum, list_sha, &n);
+    } else {
+        cp_adam_sha256(list, job->bytes, list_sha);
+    }
+    if (cp_adam_match_job(job, frame, frame_sha, list_sha, graph_sha, 0)) {
+        return true;
+    }
+    if (cp_adam.step == JOB_XED && g_getenv("ILCE_VM_XED_WORKER")) {
+        size_t next = cp_adam_replays->len;
+
+        /* Recheck every field against the actual launch, as for a saved reply. */
+        if (cp_adam_run_xed(list, params, frame) &&
+            cp_adam_match_job(job, frame, frame_sha, list_sha, graph_sha, next)) {
             return true;
         }
     }
@@ -146,7 +251,7 @@ static void cp_adam_job_read(void)
 {
     if (cp_adam.sema_phase == SEMA_ACK) {
         cp_adam.reply_ready = false;
-        cp_adam.sema_phase = SEMA_RESULT;
+        cp_adam.sema_phase = cp_adam.step == JOB_EMPTY ? SEMA_USED : SEMA_RESULT;
         return;
     }
     const CpAdamJob *job = &cp_adam_jobs[cp_adam.step];
@@ -154,6 +259,6 @@ static void cp_adam_job_read(void)
                                                       cp_adam_current()->result, job->result_size);
 
     fprintf(stderr, "adam-%s: read bytes=%u sha256=%s\n", job->name, job->result_size, sha);
-    cp_adam.step++;
-    cp_adam.sema_phase = cp_adam.step < ARRAY_SIZE(cp_adam_jobs) ? SEMA_FIRST : SEMA_USED;
+    cp_adam.sema_phase = cp_adam.step == JOB_SCENE ? SEMA_USED : SEMA_FIRST;
+    cp_adam.step = JOB_SCENE;
 }

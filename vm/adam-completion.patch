@@ -23,7 +23,7 @@
      uint32_t crc;           /* running CRC-32 state (pre-inversion) */
      uint32_t crc_armed;
      uint32_t p84;           /* last P8.4 level */
-@@ -1167,6 +1176,155 @@
+@@ -1167,6 +1176,157 @@
  static uint8_t *cp_adam_nb;          /* Adam 0x17800000..0x19FFFFFF */
  static QEMUTimer *cp_adam_rdy_timer;
  static qemu_irq cp_adam_p97;
@@ -69,8 +69,8 @@
 +
 +    /* The CP places Adam back in standby after consuming the scene result.
 +     * Only reuse the native PowerDown exchange at this boundary. */
-+    bool after_scene = cp_adam.phase == ADAM_WAKE && !cp_adam.scene_down &&
-+                       cp_adam.step == ARRAY_SIZE(cp_adam_jobs) &&
++    bool after_scene = cp_adam.phase == ADAM_WAKE &&
++                       (cp_adam.step == JOB_SCENE || cp_adam.step == JOB_EMPTY) &&
 +                       cp_adam.sema_phase == SEMA_USED;
 +
 +    if (level && cp_adam.command_ready && cp_adam.phase == ADAM_WAKE && !after_scene) {
@@ -89,7 +89,7 @@
 +    }
 +    cp_adam.command_ready = false;
 +    if (cp_adam.load_consumed) {
-+        if ((cp_adam.phase != ADAM_LOAD && !after_scene) || !cp_adam.done_level ||
++        if ((cp_adam.phase != ADAM_LOAD && !after_scene) ||
 +            cp_adam.read_base ||
 +            ldl_le_p(cp_adam_fe) != 1 || memcmp(cp_adam_fe, f->power_command, 16) ||
 +            !cp_adam_matches(cp_adam_fe + 0xa300, 0x400, f->param_sha)) {
@@ -119,7 +119,7 @@
 + * The fixture records the Adam GPIO 3.0 worker after PowerDown. */
 +static void cp_adam_wake(void *opaque, int n, int level)
 +{
-+    if (cp_adam.phase != ADAM_DOWN || cp_adam.reply_pending || cp_adam.done_level ||
++    if (cp_adam.phase != ADAM_DOWN || cp_adam.reply_pending ||
 +        !cp_adam.p84 || cp_adam.read_base || cp_adam.command_received) {
 +        return;
 +    }
@@ -128,6 +128,8 @@
 +    } else if (cp_adam.wake_high) {
 +        cp_adam.wake_high = false;
 +        cp_adam.phase = ADAM_WAKE;
++        cp_adam.sema_phase = SEMA_FIRST;
++        cp_adam.step = JOB_SEMA;
 +        cp_adam.reply_ready = false;
 +        cp_adam.reply_pending = true;
 +        fprintf(stderr, "adam-stub: completion P9.11 wake pulse\n");
@@ -154,16 +156,17 @@
 +    if (cp_adam.sema_phase == SEMA_PENDING) {
 +        cp_adam.sema_phase = SEMA_ACK;
 +        memcpy(cp_adam_fe, cp_adam_current()->ack, 16);
-+        fprintf(stderr, "adam-%s: ack=%u\n", cp_adam_jobs[cp_adam.step].name,
++        fprintf(stderr, "adam-%s: ack=%u\n",
++                cp_adam.step == JOB_EMPTY ? "empty" : cp_adam_jobs[cp_adam.step].name,
 +                ldl_le_p(cp_adam_current()->ack + 12));
 +    } else if (cp_adam.phase == ADAM_WAKE) {
 +        memcpy(cp_adam_fe + 0x50, cp_adam_fixture->wake_ack, 16);
-+        fprintf(stderr, "adam-stub: completion P17.0 high wake=%u\n",
-+                ldl_le_p(cp_adam_fe + 0x58));
++        fprintf(stderr, "adam-stub: completion P17.0 %s wake=%u\n",
++                cp_adam.done_level ? "low" : "high", ldl_le_p(cp_adam_fe + 0x58));
 +    } else if (cp_adam.phase == ADAM_DOWN) {
 +        memcpy(cp_adam_fe, cp_adam_fixture->power_ack, 16);
-+        fprintf(stderr, "adam-stub: completion P17.0 low ack=%u\n",
-+                ldl_le_p(cp_adam_fe + 12));
++        fprintf(stderr, "adam-stub: completion P17.0 %s ack=%u\n",
++                cp_adam.done_level ? "low" : "high", ldl_le_p(cp_adam_fe + 12));
 +    } else {
 +        memcpy(cp_adam_fe, cp_adam_fixture->ack, 16);
 +        fprintf(stderr, "adam-stub: completion P17.0 high ack=%u result=%u detail=%u\n",
@@ -171,15 +174,14 @@
 +                ldl_le_p(cp_adam_fixture->result + 4));
 +    }
 +    cp_adam.edge_armed = true;
-+    qemu_set_irq(cp_adam_done, cp_adam.phase != ADAM_DOWN &&
-+                 (cp_adam.sema_phase != SEMA_ACK || cp_adam.step));
++    qemu_set_irq(cp_adam_done, !cp_adam.done_level);
 +    cp_adam.edge_armed = false;
 +}
 +
  static uint32_t cp_adam_rdy_ns = 1000000;  /* [A] Adam INTROM time is [U] */
  static char *cp_adam_status_path;
  static unsigned cp_adam_nstatus;
-@@ -1376,6 +1534,11 @@
+@@ -1376,6 +1536,11 @@
          cp_adam.polls = 0;
          fprintf(stderr, "adam-stub: boot %u entry=0x%08x pc=0x%08x\n", cp_adam.boots,
                  cp_adam.entry, cp_adam_pc());
@@ -191,7 +193,7 @@
          cp_adam_log_regions(cp_adam.boots == 1 ? "at boot 1" : "at boot 2");
          return MEMTX_OK;
      }
-@@ -1421,6 +1584,13 @@
+@@ -1421,6 +1586,13 @@
          ((cp_ospi_words[0xE0 / 4] >> 16) & 0xFF) == 0x6c) {
          return MEMTX_OK;
      }
@@ -205,14 +207,14 @@
      if (wop != CP_ADAM_WOP) {
          return cp_adam_refuse("write while write opcode != 0x12", cpaddr, adam, val, true);
      }
-@@ -1445,11 +1615,25 @@
+@@ -1445,11 +1617,25 @@
                  cp_adam_pc());
          return MEMTX_OK;
      }
 -    /* The matching 16-byte command block is sent at 0x155b8e.
 -     * Store it in the modeled FE memory. Do not signal completion. */
 +    if (cp_adam.phase == ADAM_WAKE &&
-+        (cp_adam.done_level || cp_adam.sema_phase >= SEMA_ACK || cp_adam.step) &&
++        (cp_adam.done_level || cp_adam.scene_down || cp_adam.sema_phase >= SEMA_ACK || cp_adam.step) &&
 +        cp_adam_io_write(adam, size, val)) {
 +        if (cp_adam.crc_armed) {
 +            cp_adam_crc_bytes(val, size);
@@ -233,7 +235,7 @@
          stn_le_p(cp_adam_fe + off_cmd, size, val);
          if (cp_adam.crc_armed) {
              cp_adam_crc_bytes(val, size);
-@@ -1458,12 +1642,13 @@
+@@ -1458,12 +1644,13 @@
              fprintf(stderr, "adam-stub: command %08x %08x %08x %08x\n",
                      ldl_le_p(cp_adam_fe), ldl_le_p(cp_adam_fe + 4),
                      ldl_le_p(cp_adam_fe + 8), ldl_le_p(cp_adam_fe + 12));
@@ -249,7 +251,7 @@
      if (cp_adam.boots == 2 && adam >= CP_ADAM_LOAD_REQ &&
          adam - CP_ADAM_LOAD_REQ <= sizeof(cp_adam.load_request) - size) {
          uint8_t *req = cp_adam.load_request;
-@@ -1476,6 +1661,7 @@
+@@ -1476,6 +1663,7 @@
              cp_adam_crc_bytes(val, size);
          }
          cp_adam.load_received += size;
@@ -257,7 +259,7 @@
          if (cp_adam.load_received == sizeof(cp_adam.load_request)) {
              uint32_t count = ldl_le_p(req + 8);
              g_autofree gchar *sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
-@@ -1544,6 +1730,46 @@
+@@ -1544,6 +1732,46 @@
      if (!cp_adam_xlate(off, &adam)) {
          return cp_adam_refuse("window hole", cpaddr, 0, 0, false);
      }
@@ -304,7 +306,7 @@
      if (size != 4 || (adam != CP_ADAM_REG_BASE && adam != CP_ADAM_REG_BASE + 4)) {
          return cp_adam_refuse("read address", cpaddr, adam, size, false);
      }
-@@ -5162,5 +5388,8 @@
+@@ -5162,5 +5390,8 @@
      if (!s->setclr || cp_is_scu_pll(s->base + word) || cp_is_scu_plain(s->base + word)) {
          s->r[word >> 2] = v;
 +        if (cp_adam_fixture && s->base == 0xf1058000) {
@@ -313,7 +315,7 @@
          cp_mtg_written(s, word);    /* E9551: no-op unless cp-mtg-recv-tick=on */
          cp_vph_written(s, word);    /* E9598: no-op unless cp-vph-sync=on */
          cp_siox_written(s, word);   /* E9865: no-op unless cp-sio-xfer=on */
-@@ -5352,10 +5581,18 @@
+@@ -5352,10 +5583,18 @@
  }
  
  /* E9428 adam-stub: window, buffers, GPIO wiring and snapshot state (contract at cp_adam_*). */
@@ -333,7 +335,7 @@
  
      memset(&cp_adam, 0, sizeof(cp_adam));
      cp_adam_on = true;
-@@ -5377,6 +5614,35 @@
+@@ -5377,6 +5616,35 @@
      a6700_snap_buf(b, cp_adam_fe, CP_ADAM_FE_SIZE);
      a6700_snap_buf(b, cp_adam_nb, CP_ADAM_NB_SIZE);
      a6700_snap_timer(b, cp_adam_rdy_timer);
@@ -369,7 +371,7 @@
      error_printf("sony-a6700-cp: adam-stub=on (E9428/E9423 s5): P8.4 -> P9.7 after %u ns [A], "
                   "P9.4 = 1 [A]; STIG 0x65/0x72 config registers + CRC-32; window "
                   "0xD4000000..0xDBFFFFFF over cp.memcfg4; status %s\n", cp_adam_rdy_ns,
-@@ -8932,7 +9198,7 @@
+@@ -8932,7 +9200,7 @@
                           "cp-ospi-flash=on and cp-dma330=on (E9423 section 5)");
              exit(1);
          }

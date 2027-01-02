@@ -2,9 +2,10 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import tempfile
 import unittest
 
-from vm import bird_host, native_bird as bird, sema_frame
+from vm import bird_host, bird_replay, native_bird as bird, native_sema, sema_frame
 
 
 @unittest.skipUnless(os.getenv("A1M2_BIRD_CAPTURE") and os.getenv("A1M2_BIRD_FEED"),
@@ -18,6 +19,14 @@ class NativeBirdTests(unittest.TestCase):
         cls.frame = sema_frame.level0(Path(os.environ["A1M2_BIRD_FEED"]).read_bytes())
         cls.graph = bird_host.stock_graph(bird_host.DEV / "nflasha15_unpacked" /
                                           bird_host.NAB.lstrip("/"), 7)
+
+    def test_empty_command_after_second_scene(self):
+        machine = native_sema.SegmentationMachine(b"", True, 0x13000000)
+        machine.operations = 0
+        machine.cpu.mem_write(0x0ff00000, bytes(12))
+        self.assertEqual(machine.submit([0, 0x0ff00000, 12, 0]), [0, 0x0ff00000, 12, 1])
+        self.assertEqual(machine.edges, [0])
+        self.assertEqual(machine.stages, [])
 
     def test_three_crops_and_native_jnp_completion(self):
         crops = []
@@ -62,3 +71,14 @@ class NativeBirdTests(unittest.TestCase):
         self.assertEqual(result, (cache / "result.bin").read_bytes())
         self.assertEqual(report["result_sha256"], expected["result_sha256"])
         self.assertEqual(report["jnp"], expected["jnp"])
+        index = 0
+        with tempfile.TemporaryDirectory(dir=cache.parent) as work:
+            directory = Path(work)
+            (directory / "request.bin").write_bytes(self.data + self.parameters + self.frame)
+            execution = bird_replay.request(directory, lambda graph, image: execute(image))
+            reply = (directory / "result.reply").read_bytes()
+            self.assertEqual(reply[:8], b"BIRDXED1")
+            self.assertEqual(reply[8:40], sha256(self.data + self.parameters).digest())
+            self.assertEqual(reply[104:136], sha256(self.frame).digest())
+            self.assertEqual(reply[168:], result)
+            self.assertEqual(execution["result_sha256"], report["result_sha256"])

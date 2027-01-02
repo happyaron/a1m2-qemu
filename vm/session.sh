@@ -26,7 +26,7 @@ if [ "${1:-}" = "--bird" ]; then
     inputs="$inputs-bird"
 fi
 unset ILCE_VM_SENSOR ILCE_VM_ADAM_REPLY ILCE_VM_ADAM_LIST ILCE_VM_ADAM_SCENE ILCE_VM_ADAM_DETECTOR ILCE_VM_SEMA_REPLY ILCE_VM_IDT
-unset ILCE_VM_ADAM_TRANSFERS
+unset ILCE_VM_ADAM_TRANSFERS ILCE_VM_XED_WORKER
 peer=cp-ospi-nor=on
 reply=no
 if [ "${1:-}" = "--adam" ] || [ "${1:-}" = "--adam-capture" ]; then
@@ -119,6 +119,14 @@ case "$action" in
             esac
             export ILCE_VM_SEMA_REPLY
             shift 2
+        fi
+        if [ "${1:-}" = "--bird-worker" ]; then
+            if [ -z "${ILCE_VM_ADAM_TRANSFERS:-}" ] || [ -z "${ILCE_VM_SEMA_REPLY:-}" ]; then
+                echo "--bird-worker requires --adam --trace and --sema-reply" >&2
+                exit 1
+            fi
+            export ILCE_VM_XED_WORKER="$PWD/../../vm/bird_replay.py"
+            shift
         fi
         if [ "${1:-}" = "--feed" ]; then
             case "$2" in
