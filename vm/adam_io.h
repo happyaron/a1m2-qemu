@@ -1,8 +1,12 @@
 /* ILCE-1M2 CP 4.00. Two frame buffers (0x15deda, 0x15def2) and the
  * contiguous working allocations for IDs 5, 4, 1, 2 (0x154bc8).
  * Only the CP-to-Adam writes are implemented here. */
+#define CP_ADAM_SEMA_FRAME_SIZE 0x70800
+#define CP_ADAM_SEMA_LIST 0x104dfe00
+#define CP_ADAM_SEMA_LIST_SIZE 0x63c
+
 static struct {
-    uint32_t first, bytes, transfers;
+    uint32_t first, bytes, transfers, sema_source;
     bool captured;
     uint8_t frames[2 * 0x258000];
     uint8_t work[0x10757600 - 0x10496000];
@@ -30,6 +34,9 @@ static void cp_adam_io_flush(void)
         return;
     }
     cp_adam_io.transfers++;
+    if ((addr == 0x13000000 || addr == 0x13258000) && bytes == CP_ADAM_SEMA_FRAME_SIZE) {
+        cp_adam_io.sema_source = addr;
+    }
     if (cp_adam_io.transfers <= 64 || is_power_of_2(cp_adam_io.transfers)) {
         const uint8_t *src = cp_adam_io_at(addr, bytes);
         g_autofree char *sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, src, bytes);
@@ -41,10 +48,10 @@ static void cp_adam_io_flush(void)
      * Keep its arguments private beside the optional execution trace. */
     if (!cp_adam_io.captured && addr == 0x104e03e0 && bytes == 0x5c) {
         const char *path = g_getenv("ILCE_VM_ADAM_LIST");
-        const uint8_t *list = cp_adam_io_at(0x104dfe00, 0x63c);
+        const uint8_t *list = cp_adam_io_at(CP_ADAM_SEMA_LIST, CP_ADAM_SEMA_LIST_SIZE);
 
         cp_adam_io.captured = true;
-        if (path && !g_file_set_contents(path, (const char *)list, 0x63c, NULL)) {
+        if (path && !g_file_set_contents(path, (const char *)list, CP_ADAM_SEMA_LIST_SIZE, NULL)) {
             error_report("adam-dma: cannot save the first segmentation list");
         }
     }

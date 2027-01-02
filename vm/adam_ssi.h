@@ -7,7 +7,7 @@ static struct {
     unsigned count;
     enum { SSI_IDLE, SSI_HEADER, SSI_PAYLOAD, SSI_STATUS } phase;
     uint8_t staging[16];
-    bool high, staged;
+    bool high, staged, receipt_ready;
 } adam_ssi;
 static qemu_irq adam_ssi_ready, adam_ssi_dma_irq[2];
 static QEMUTimer *adam_ssi_timer;
@@ -33,6 +33,7 @@ static void adam_ssi_request(void *opaque, int n, int level)
     switch (adam_ssi.phase) {
     case SSI_IDLE:
         cp_adam_io_flush();
+        adam_ssi.receipt_ready = false;
         adam_ssi.phase = SSI_HEADER;
         break;
     case SSI_HEADER:
@@ -80,6 +81,7 @@ static uint64_t adam_ssi_read(void *opaque, hwaddr off, unsigned size)
         adam_ssi.count += 2;
         if (adam_ssi.count == 16) {
             adam_ssi.phase = SSI_IDLE;
+            adam_ssi.receipt_ready = true;
             error_printf("adam-ssi: receipt bytes=16\n");
         }
         return 0;

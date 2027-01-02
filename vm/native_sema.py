@@ -33,7 +33,7 @@ else:
 
 RESIZE = 0x0300d000
 CONVERT = 0x0300c000
-SOURCE, RGB, MASK = 0x13000000, 0x104e0440, 0x1050a740
+RGB, MASK = 0x104e0440, 0x1050a740
 SCALED, GRAY, RESULT = 0x1051a340, 0x1051b540, 0x10518840
 COMPACT = 64 * 36
 N = pixels.PIXELS
@@ -71,10 +71,11 @@ class SegmentationNetwork(AdamNetwork):
 
 
 class SegmentationMachine(PowerMachine):
-    def __init__(self, data, exe):
+    def __init__(self, data, exe, source):
         super().__init__(adam_params.parameters())
         self.stages = []
         self.exe = exe
+        self.source = source
         self.cpu.mem_map(0x104d0000, 0x90000)
         self.cpu.mem_map(0x13000000, 0x4b0000)
         self.cpu.mem_map(0x0ff00000, 0x100000)
@@ -92,12 +93,12 @@ class SegmentationMachine(PowerMachine):
         if stage in (1, 5):
             registers = tuple(self.word(RESIZE + off)
                               for off in (0x100, 0x110, 0x80, 0x88, 0x9c, 0xa4, 0xb0))
-            expected = ((SOURCE, SCALED, 0x1680280, 1280, 0xb3013f, 0xb3013f, 640) if stage == 1 else
+            expected = ((self.source, SCALED, 0x1680280, 1280, 0xb3013f, 0xb3013f, 640) if stage == 1 else
                         (GRAY, SCALED, 0xb40140, 640, 0x23003f, 0x23003f, 128))
             if self.stages[-1]["irq"] != 141 or registers != expected:
                 raise ValueError("Unsupported segmentation resize")
             if stage == 1:
-                data = pixels.resize_uyvy(self.cpu.mem_read(SOURCE, 640 * 360 * 2))
+                data = pixels.resize_uyvy(self.cpu.mem_read(self.source, 640 * 360 * 2))
             else:
                 labels = self.cpu.mem_read(GRAY, 2 * N)[1::2]
                 data = gray_uyvy(pixels.compact_mask(labels))
@@ -187,11 +188,11 @@ def replay(trace, data, *, frame=None, exe=None, reply=None):
     if (record["address"] != adam.NB_BASE + slot["start"] or record["size"] != len(graph) or
             record["sha256"] != slot["sha256"] or sha256(graph).hexdigest() != slot["sha256"]):
         raise ValueError("Expected the stock graph 5 transfer")
-    machine = SegmentationMachine(data, exe)
+    machine = SegmentationMachine(data, exe, int(info["source"], 16))
     if exe is not None:
         if len(frame) != sema_frame.LEVEL0_BYTES or int(info["result"], 16) != RESULT:
             raise ValueError("Unexpected frame or compact result layout")
-        machine.cpu.mem_write(SOURCE, frame)
+        machine.cpu.mem_write(machine.source, frame)
     network = SegmentationNetwork(machine)
     network.load(graph)
     try:
@@ -205,7 +206,8 @@ def replay(trace, data, *, frame=None, exe=None, reply=None):
             or machine.stages[0]["source"] != info["source"]):
         raise ValueError("Native Adam bindings or preprocessing differ from the CP list")
     report = dict(graph=network.graph, stages=machine.stages, inputs=info["inputs"], output=output,
-                  graph_sha256=record["sha256"], pixel_processing=exe is not None, inference=ack is not None)
+                  graph_sha256=record["sha256"], list_sha256=sha256(data).hexdigest(),
+                  pixel_processing=exe is not None, inference=ack is not None)
     if ack is None:
         return dict(report, stopped_at="vip_run_network")
     compact = bytes(machine.cpu.mem_read(RESULT, COMPACT))

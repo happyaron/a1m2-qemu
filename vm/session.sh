@@ -20,7 +20,7 @@ if [ "${1:-}" = "--custom" ]; then
     name=one
     inputs="$PWD/inputs/1m2"
 fi
-unset ILCE_VM_SENSOR ILCE_VM_ADAM_REPLY ILCE_VM_ADAM_LIST ILCE_VM_IDT
+unset ILCE_VM_SENSOR ILCE_VM_ADAM_REPLY ILCE_VM_ADAM_LIST ILCE_VM_SEMA_REPLY ILCE_VM_IDT
 peer=cp-ospi-nor=on
 reply=no
 if [ "${1:-}" = "--adam" ] || [ "${1:-}" = "--adam-capture" ]; then
@@ -93,9 +93,23 @@ case "$action" in
             cp_opts="$cp_opts,cp-camcore=on"
             shift
         fi
+        prc=no
         if [ "${1:-}" = "--prc" ]; then
+            prc=yes
             cp_opts="$cp_opts,cp-prc=on"
             shift
+        fi
+        if [ "${1:-}" = "--sema-reply" ]; then
+            if [ "$reply" != yes ] || [ "$prc" != yes ] || [ "$#" -lt 2 ]; then
+                echo "--sema-reply PATH requires --adam and --prc" >&2
+                exit 1
+            fi
+            case "$2" in
+                /*) ILCE_VM_SEMA_REPLY=$2 ;;
+                *) ILCE_VM_SEMA_REPLY=$caller/$2 ;;
+            esac
+            export ILCE_VM_SEMA_REPLY
+            shift 2
         fi
         if [ "${1:-}" = "--feed" ]; then
             case "$2" in
