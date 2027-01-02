@@ -149,7 +149,7 @@ class SessionCleanupTests(unittest.TestCase):
         stat = Path(f"/proc/{pid}/stat")
         try:
             return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return False
 
     def run_cosim_failure(self, partial=False, signum=None):
