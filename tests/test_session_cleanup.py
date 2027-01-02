@@ -11,6 +11,8 @@ import io
 import os
 from pathlib import Path
 import re
+import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -138,19 +140,35 @@ class SessionCleanupTests(unittest.TestCase):
         # A shell wrapper, Python runner and TERM-resistant descendant model the
         # upstream runner hierarchy. Only these fixture process groups are killed.
         path.parent.mkdir(exist_ok=True)
-        path.write_text("#!/bin/sh\n\"" + sys.executable + "\" -c 'import os,signal,subprocess,sys,time; "
-                        "p=subprocess.Popen([sys.executable,\"-c\",\"import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(60)\"]); "
-                        "open(sys.argv[1]+\".pids\",\"w\").write(str(os.getpid())+\" \"+str(p.pid)); time.sleep(60)' \"$0\" &\nwait\n")
+        path.write_text(f'''#!/bin/sh
+{shlex.quote(sys.executable)} - "$0" <<'PY' &
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+descendant = ("import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+              "print('ready', flush=True); time.sleep(60)")
+child = subprocess.Popen([sys.executable, "-c", descendant], stdout=subprocess.PIPE)
+with child.stdout as ready:
+    if ready.readline().strip() != b"ready":
+        raise RuntimeError("fixture descendant exited before installing its signal handler")
+pidfile = Path(sys.argv[1] + ".pids")
+pending = pidfile.with_suffix(".pending")
+pending.write_text(str(os.getpid()) + " " + str(child.pid))
+pending.replace(pidfile)
+time.sleep(60)
+PY
+wait
+''')
         path.chmod(0o700)
 
     @staticmethod
-    def running(pid):
-        # A dead orphan may remain a zombie until this host's init reaps it.
-        stat = Path(f"/proc/{pid}/stat")
-        try:
-            return stat.read_text().rsplit(")", 1)[1].split()[0] != "Z"
-        except (FileNotFoundError, ProcessLookupError):
-            return False
+    def wait_for_exit(pidfd, timeout_ms):
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        return bool(poller.poll(timeout_ms))
 
     def run_cosim_failure(self, partial=False, signum=None):
         fixture = self.base / self.id().rsplit(".", 1)[-1]
@@ -163,6 +181,7 @@ class SessionCleanupTests(unittest.TestCase):
         sentinel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
         self.addCleanup(lambda: (sentinel.terminate(), sentinel.wait()) if sentinel.poll() is None else None)
         children = []
+        descendants = []
         real_popen = subprocess.Popen
 
         def launch(*args, **kwargs):
@@ -174,6 +193,13 @@ class SessionCleanupTests(unittest.TestCase):
             while not pidfile.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(pidfile.exists(), "fixture runner did not start")
+            runner, resistant = (int(pid) for pid in pidfile.read_text().split())
+            for pid in (runner, resistant):
+                pidfd = os.pidfd_open(pid)
+                self.addCleanup(os.close, pidfd)
+                self.assertEqual(os.getpgid(pid), child.pid)
+                self.addCleanup(self.force_cleanup_descendant, pidfd)
+                descendants.append((pid, pidfd))
             return child
 
         fake_signal = types.SimpleNamespace(SIGTERM=signal.SIGTERM, SIGINT=signal.SIGINT,
@@ -196,12 +222,11 @@ class SessionCleanupTests(unittest.TestCase):
             exec(compile(module, "fake-cosim", "exec"), ns)
         for child in children:
             self.assertIsNotNone(child.returncode)
-        descendants = [int(pid) for p in fixture.rglob("*.pids") for pid in p.read_text().split()]
-        deadline = time.monotonic() + 2
-        while any(self.running(pid) for pid in descendants) and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertTrue(descendants)
-        self.assertFalse(any(self.running(pid) for pid in descendants))
+        self.assertEqual(len(descendants), 2 * len(children))
+        deadline = time.monotonic() + 5
+        for pid, pidfd in descendants:
+            timeout_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            self.assertTrue(self.wait_for_exit(pidfd, timeout_ms), f"fixture descendant {pid} survived cleanup")
         self.assertIsNone(sentinel.poll(), "cleanup affected an unrelated process")
         self.assertFalse(sock_dir.exists())
         self.assertEqual(len(children), 1 if partial else 2)
@@ -215,6 +240,11 @@ class SessionCleanupTests(unittest.TestCase):
         except ProcessLookupError:
             pass
         child.wait()
+
+    def force_cleanup_descendant(self, pidfd):
+        with contextlib.suppress(ProcessLookupError):
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        self.assertTrue(self.wait_for_exit(pidfd, 5000), "fixture descendant survived fallback cleanup")
 
     def test_bridge_failure_cleans_descendants_only(self):
         self.run_cosim_failure()
