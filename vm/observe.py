@@ -193,6 +193,13 @@ CP = {
     "seq_face_setup": (0x51e974,), "seq_face_enabled": (0x51e9a2,),
     "seq_face_res1": (0x51ea24,), "seq_face_res2": (0x51ea50,),
     "seq_face_work": (0x51ed0c,),
+    "cam_head_result": (0x531644,), "cam_l0_result": (0x532694,),
+    "cam_iif_pre_result": (0x53269e,), "cam_iif_post_result": (0x5326a8,),
+    "cam_l0_arm": (0x53270e,), "cam_l0_signal": (0xbc4958,),
+    "cam_l0_wait": (0x509976,), "cam_l0_poll": (0x509e84,),
+    "cam_l0_lost": (0x509eae,), "cam_refresh_request": (0xbbd484,),
+    "cam_refresh_flags": (0x509c4a,), "cam_refresh_count": (0x509c5e,),
+    "cam_refresh": (0x509c7c,), "cam_refresh_limit": (0x509c64,),
     "start_cam": (0x5309dc,), "start_l0": (0x532620,),
     "vd_pre_task": (0x524a60,), "vd_pre_wait": (0x524a9a,), "vd_pre_result": (0x524a9e,),
     "cam_core_start": (0x7c9ce2,), "sa_status": (0x801b4a,),
@@ -314,6 +321,13 @@ def decode(event, registers, words):
         return registers[1]
     if event == "adam_gpio_other":
         return registers[:2]
+    if event in ("cam_head_result", "cam_refresh_flags"):
+        return registers[1]
+    if event in ("cam_l0_result", "cam_iif_pre_result", "cam_iif_post_result",
+                 "cam_l0_wait", "cam_l0_poll", "cam_refresh_count"):
+        return registers[0]
+    if event in ("cam_l0_arm", "cam_l0_signal"):
+        return {"group": registers[0], "mask": hex(registers[1])}
     if event == "cam_event_callback":
         return hex(registers[2])
     if event == "capture_handler":

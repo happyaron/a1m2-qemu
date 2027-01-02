@@ -122,6 +122,20 @@ class CameraProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "submission"):
             observe.require_opd_job(trace)
 
+    def test_capture_refresh_keeps_arm_poll_and_signal_distinct(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as work:
+            log = Path(work) / "cp.log"
+            log.write_text(
+                "1 2 cam_l0_arm 1 0x53270e 3e fffffffe 0 0\n"
+                "2 3 cam_l0_poll 1 0x509e84 ffffffce 0 0 0\n"
+                "3 3 cam_refresh_count 1 0x509c5e b 0 0 0\n"
+                "4 0 cam_l0_signal 1 0xbc4958 3e 1 0 0\n")
+            samples = observe.events(log)["samples"]
+        self.assertEqual(samples["cam_l0_arm"], [{"group": 62, "mask": "0xfffffffe"}])
+        self.assertEqual(samples["cam_l0_signal"], [{"group": 62, "mask": "0x1"}])
+        self.assertEqual(samples["cam_l0_poll"], [0xffffffce])
+        self.assertEqual(samples["cam_refresh_count"], [11])
+
     def test_receiver_and_source_addresses_remain_distinct(self):
         self.assertEqual(observe.decode("opd_output", [9, 0, 0x100, 0], []),
                          {"channel": 0, "address": "0x100"})
