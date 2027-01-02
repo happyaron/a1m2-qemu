@@ -112,6 +112,12 @@ CP = {
     "af_on_irq": (0xb76dec,), "af_on_level": (0xb76e08,),
     "shutter_half_irq": (0xb76ca0,), "shutter_half_level": (0xb76cbc,),
     "keypoint_init": (0x889774,), "bed_select": (0x889788,),
+    "subject_request": (0x38406c, 0, 3), "subject_apply": (0x38408e,),
+    "subject_tuning": (0x2fd4c0,), "subject_profile": (0x2ffd9a,),
+    "keypoint_select": (0x2f997c,), "keypoint_gate": (0x2fa6d4,),
+    "keypoint_admit": (0x2fa766,), "keypoint_submit": (0x15d632, 0, 3),
+    "xhd_binding": (0x2f7550, 2, 1), "xed_binding": (0x2f6206, 2, 1),
+    "xhd_consume": (0x2f77f4,), "xhd_request": (0x2cabc4,),
     "bed_map1": (0x803a92,), "bed_map2": (0x803a9e,), "bed_submit": (0x80f4f6,),
     "xed_reader": (0x2f6ee4,), "xed_selector": (0x89d99a,), "xed_reject": (0x89d5d2,),
     "iif_config": (0x7ddd0c,), "iif_enable": (0x26f8e0,), "iif_irq": (0x7dbee4,),
@@ -245,9 +251,9 @@ CP = {
     "mode_decision": (0x15c0f0,), "process_request": (0x23f4e4,),
     "exec_request": (0x2a5ca0,), "auto_dispatch": (0x2c9a68,),
     "xhd_backend": (0x2cb454,), "graph_field": (0x2f84ea,),
-    "eye_descriptors": (0x2f6190,), "eye_init": (0x2f6e14,),
+    "eye_descriptors": (0x2f6190, 0, 2), "eye_init": (0x2f6e14,),
     "eye_allocate": (0x2f60ac,), "eye_regions": (0x2f6e70,),
-    "body_descriptors": (0x2f74ec,), "body_init": (0x2f8090,),
+    "body_descriptors": (0x2f74ec, 0, 2), "body_init": (0x2f8090,),
     "seq_callback": (0x15b608,), "load_detection": (0x2a4148,),
     "result_callback": (0x84088e,),
 }
@@ -333,6 +339,20 @@ def build():
 
 
 def decode(event, registers, words):
+    if event == "subject_request" and len(words) == 3:
+        return {"command": hex(words[0]), "target": words[2] & 255}
+    if event == "subject_apply" and registers[0] == 0x1502ec8:
+        return registers[1]
+    if event in ("keypoint_admit", "subject_tuning", "subject_profile"):
+        return registers[0]
+    if event == "keypoint_select":
+        return registers[2]
+    if event == "keypoint_submit" and words:
+        return words
+    if event in ("body_descriptors", "eye_descriptors") and len(words) == 2:
+        return {"graph": words[1], "block": hex(registers[1]), "count": registers[2]}
+    if event in ("xhd_binding", "xed_binding") and words:
+        return {"graph": words[0], "address": hex(registers[2])}
     if event in ("adam_job_done", "adam_job_alt") and len(words) >= 10:
         row = decode("adam_command_queue", [], words[:10])
         row["status"] = registers[0]
@@ -357,7 +377,7 @@ def decode(event, registers, words):
         row = {"id": job, "type": command, "callback": hex(callback)}
         if command in (0, 4):
             row["request"] = [op, addr, size, 0]
-        if command in (0, 8, 13, 0x24) and len(words) >= 7 + 3 * count:
+        if command in (0, 8, 12, 13, 0x24) and len(words) >= 7 + 3 * count:
             row["copies"] = [{"cp": hex(words[i]), "adam": hex(words[i + 1]), "bytes": words[i + 2]}
                              for i in range(7, 7 + 3 * count, 3)]
         return row

@@ -20,7 +20,13 @@ if [ "${1:-}" = "--custom" ]; then
     name=one
     inputs="$PWD/inputs/1m2"
 fi
+if [ "${1:-}" = "--bird" ]; then
+    shift
+    name="${name}bird"
+    inputs="$inputs-bird"
+fi
 unset ILCE_VM_SENSOR ILCE_VM_ADAM_REPLY ILCE_VM_ADAM_LIST ILCE_VM_ADAM_SCENE ILCE_VM_ADAM_DETECTOR ILCE_VM_SEMA_REPLY ILCE_VM_IDT
+unset ILCE_VM_ADAM_TRANSFERS
 peer=cp-ospi-nor=on
 reply=no
 if [ "${1:-}" = "--adam" ] || [ "${1:-}" = "--adam-capture" ]; then
@@ -52,6 +58,7 @@ if [ "${1:-}" = "--trace" ]; then
         trace_dir=$(mktemp -d "$PWD/runs/recognition-XXXXXXXX")
         cp "$inputs/inputs.json" "$trace_dir/inputs.json"
         if [ "$reply" = yes ]; then
+            export ILCE_VM_ADAM_TRANSFERS="$trace_dir"
             export ILCE_VM_ADAM_SCENE="$trace_dir/next-list.bin"
             export ILCE_VM_ADAM_DETECTOR="$trace_dir/detector-list.bin"
             export ILCE_VM_ADAM_LIST="$trace_dir/adam-list.bin"

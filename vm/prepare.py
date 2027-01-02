@@ -64,7 +64,7 @@ def graph(nab, slot):
                 sha256=hashlib.sha256(data).hexdigest())
 
 
-def power_on(backup):
+def power_on(backup, bird):
     """Supply the boot event normally left in the AP RAM settings by the loader."""
     sys.path.insert(0, str(EMU / "third_party/prism-research"))
     from tools.research.a6700_cp_backup_overlay import locate_item
@@ -75,6 +75,13 @@ def power_on(backup):
     # k_upm_setup_boot_factor in 4.00 upm.ko copies these ten words from
     # record offset 4. Use its initial .data values (0x7c through 0xa3).
     struct.pack_into("<10I", data, item["payload_offset"] + 4, 2, 1, 1, 0, 1, 0, 1, 0, 0, 0)
+    if bird:
+        # Recognition Target is an ordinary one-byte AP preference. The
+        # adjacent 0x3a8 record is the separate memory-recall array.
+        target = locate_item(data, 0x2cf, 0x3a7)
+        if target["type"] != 1 or data[target["payload_offset"]] != 1:
+            sys.exit("Expected the factory Human recognition preference")
+        data[target["payload_offset"]] = 4
     return data
 
 
@@ -150,7 +157,7 @@ def install_sensor(stage, image, base, dev, hashes):
     hashes["sensor"] = dict(offset=base + offset, size=size, vmcam=sha256(client))
 
 
-def assemble(fw, usr, dest, diagnostic, sensor, custom):
+def assemble(fw, usr, dest, diagnostic, sensor, custom, bird):
     dev = fw / "0700_part_image/dev"
     appli = fw / "0800_appli"
     conf = fw / "0300_partconf/partinf.conf"
@@ -218,7 +225,9 @@ def assemble(fw, usr, dest, diagnostic, sensor, custom):
             # Only the AP preload gets the power-on event. Keep the original
             # preset on the settings volume and in the CP fixture.
             hashes["setting/Backup.bin"] = hashes["Backup.bin"]
-            (stage / "Backup.bin").write_bytes(power_on(backup))
+            (stage / "Backup.bin").write_bytes(power_on(backup, bird))
+            if bird:
+                hashes["recognition_target"] = "Bird"
             hashes["Backup.bin"] = sha256(stage / "Backup.bin")
             prepare_cp(dev, stage, backup)
             for path in sorted((stage / "cp").rglob("*")):
@@ -242,7 +251,10 @@ if __name__ == "__main__":
     parser.add_argument("--diagnostic", action="store_true", help="Boot the AP firmware shell only")
     parser.add_argument("--sensor", action="store_true", help="Build separate VM inputs for RGB replay")
     parser.add_argument("--custom", action="store_true", help="Use A1M2_USR or private/usr.img")
+    parser.add_argument("--bird", action="store_true", help="Select Bird in a separate AP settings preload")
     args = parser.parse_args()
+    if args.bird and args.diagnostic:
+        parser.error("--bird requires the camera application")
     usr = CUSTOM_USR if args.custom else DEV / "nflasha15"
     if not (FW / "0300_partconf/partinf.conf").is_file():
         parser.error(f"Set A1M2_FIRMWARE to the unpacked 4.00 root (currently {FW})")
@@ -251,6 +263,8 @@ if __name__ == "__main__":
     if not (EMU / "upstream-a6700/build_emmc_image.py").is_file():
         parser.error("Missing upstream helpers. Run tools/bootstrap.sh first.")
     name = "1m2" if args.custom else "1m2-stock"
+    if args.bird:
+        name += "-bird"
     dest = EMU / "inputs" / (name + ("-diag" if args.diagnostic else "") + ("-sensor" if args.sensor else ""))
     dest.mkdir(parents=True, exist_ok=True)
-    assemble(FW, usr, dest, args.diagnostic, args.sensor, args.custom)
+    assemble(FW, usr, dest, args.diagnostic, args.sensor, args.custom, args.bird)

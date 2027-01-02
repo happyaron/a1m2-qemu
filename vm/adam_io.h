@@ -45,6 +45,16 @@ static void cp_adam_io_flush(void)
 
         error_printf("adam-dma: host_us=%" PRId64 " address=0x%x bytes=%u sha256=%s\n",
                      g_get_monotonic_time(), addr, bytes, sha);
+        /* Bird search and eye lists have separate parameter transfers.
+         * Preserve their order even when the guest reuses an allocation. */
+        const char *dir = g_getenv("ILCE_VM_ADAM_TRANSFERS");
+        if (dir && cp_adam_io.transfers <= 64 && addr >= 0x10496000 && addr < 0x10757600) {
+            g_autofree char *path = g_strdup_printf("%s/adam-%02u-%08x.bin", dir,
+                                                    cp_adam_io.transfers, addr);
+            if (!g_file_set_contents(path, (const char *)src, bytes, NULL)) {
+                error_report("adam-dma: cannot save transfer %u", cp_adam_io.transfers);
+            }
+        }
     }
     /* The seventh segmentation transfer completes the first CP list.
      * Keep its arguments private beside the optional execution trace. */
