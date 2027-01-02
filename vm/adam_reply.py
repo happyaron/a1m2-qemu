@@ -16,8 +16,8 @@ else:
     import native_adam
     from native_adam_dispatch import dispatch
 
-MAGIC = b"A1ADAM03"
-FIXTURE = Struct("<8s32s32s32s4I4I4I32s4I4I")
+MAGIC = b"A1ADAM04"
+FIXTURE = Struct("<8s32s32s32s4I4I4I32s4I4I4I")
 UNWRITTEN = 0xA5A5A5A5
 
 
@@ -32,6 +32,16 @@ def select_capture(manifest):
             trace["firmware"]["cpapp-b.bin"] != manifest["cp/cpapp-b.bin"]):
         raise ValueError("VM manifest differs from the Adam capture")
     return trace
+
+
+def wake_ack(wake):
+    """Use the actual mailbox the isolated GPIO worker cleaned before its rising edge."""
+    if (wake["irq"] != 32 or wake["selector"] != 4 or wake["event"] != 3 or wake["mode"] != 1
+            or wake["handler_return"] != 0 or wake["controller_state"] != 1
+            or wake["after"] != [1] * 4 or wake["gpio_levels"] != [0, 1]
+            or wake["cache"] != [0x0fe00050, 16, 1, 2] or wake["words"] != [0, 0, 1, 0]):
+        raise ValueError("Unexpected Adam wake completion")
+    return wake["words"]
 
 
 def encode_reply(trace, result, power):
@@ -54,8 +64,7 @@ def encode_reply(trace, result, power):
             or completion["cache_calls"] != [[0x0fe00000, 16, 1, 2]]):
         raise ValueError("Unexpected Adam command completion")
     done = power["completion"]
-    # The CP continues on the falling edge alone. It never checked the second
-    # status word in either capture, so do not signal a failed replay.
+    # Check both workers before giving the device either completion edge.
     if (power["adam_sha256"] != result["adam_sha256"] or power["command_words"] != [1, 0, 0, 0]
             or done["command_words"] != [1, 0, 0, 1] or power["handler_return"] != 0
             or done["handler_return"] != 0 or power["after"] != [6] * 4 or power["controller_state"] != 2
@@ -64,7 +73,7 @@ def encode_reply(trace, result, power):
     return FIXTURE.pack(MAGIC, bytes.fromhex(result["adam_sha256"]), bytes.fromhex(nab_digest),
                         bytes.fromhex(request_digest), *command, *ack, status, detail, 0, 0,
                         bytes.fromhex(power["parameter_sha256"]), *power["command_words"],
-                        *done["command_words"])
+                        *done["command_words"], *wake_ack(power["wake"]))
 
 
 def generate(manifest, output):
@@ -74,7 +83,7 @@ def generate(manifest, output):
             decoded["parameter"], decoded["length"]) != (9, 0, 1, native_adam.ENTRY, native_adam.REQUEST, 0x280):
         raise ValueError("Captured command does not dispatch to the Adam network loader")
     with tempfile.TemporaryDirectory(prefix="adam-reply-", dir=output.parent) as work:
-        reply = encode_reply(trace, native_adam.replay(trace, Path(work)), adam_power.replay(manifest))
+        reply = encode_reply(trace, native_adam.replay(trace, Path(work)), adam_power.replay(manifest, wake=True))
     with tempfile.TemporaryDirectory(prefix=".adam-reply-", dir=output.parent) as work:
         stage = Path(work) / output.name
         stage.write_bytes(reply)

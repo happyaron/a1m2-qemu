@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch
 
 from vm import adam_power
+from vm.adam_reply import wake_ack
 from vm.adam_params import parameters
 from vm.native_adam_dispatch import EVENT
 
@@ -31,9 +32,17 @@ class AdamPowerTests(unittest.TestCase):
         wake = result["wake"]
         self.assertEqual((wake["flag"], wake["selector"], wake["event"], wake["mode"]), (16, 4, 3, 1))
         self.assertEqual(wake["after"], [1] * 4)
-        self.assertEqual((wake["controller_state"], wake["handler_return"], wake["completion"]), (1, 0, 1))
+        self.assertEqual((wake["controller_state"], wake["handler_return"]), (1, 0))
+        self.assertEqual(wake["words"], [0, 0, 1, 0])
         self.assertEqual(wake["cache"], [0x0FE00050, 16, 1, 2])
         self.assertEqual(wake["gpio_levels"], [0, 1])
+        self.assertEqual(wake_ack(wake), wake["words"])
+        for change in ({"irq": 33}, {"selector": 3}, {"event": 4}, {"mode": 0},
+                       {"handler_return": 1}, {"controller_state": 2}, {"after": [6] * 4},
+                       {"gpio_levels": [0]}, {"cache": [0x0FE00000, 16, 1, 2]},
+                       {"words": [0, 0, 0, 0]}):
+            with self.subTest(change), self.assertRaisesRegex(ValueError, "wake completion"):
+                wake_ack(wake | change)
 
     def test_unrecognized_queue_cannot_signal_completion(self):
         machine = adam_power.PowerMachine(parameters())

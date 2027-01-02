@@ -319,7 +319,7 @@ class PowerMachine:
         status = self.process(WAKE_WORKER)
         return dict(input="synthetic pulse on GPIO 3.0", irq=number, flag=flag, selector=selector,
                     event=event, mode=mode, handler_return=status, after=self.states(),
-                    controller_state=self.word(POWER_STATE), completion=self.word(adam.COMMAND + 0x58),
+                    controller_state=self.word(POWER_STATE), words=list(self.words(adam.COMMAND + 0x50, 4)),
                     cache=self.cache[-1], gpio_levels=list(self.edges))
 
 
