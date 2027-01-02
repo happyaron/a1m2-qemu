@@ -93,9 +93,16 @@ class FeedReportTests(unittest.TestCase):
         (inputs / "inputs.json").write_text(json.dumps(
             {"nab": "synthetic", "slot7": {"kind": "stock"}}))
         (run / "cp/cmd.txt").write_text(f"cp-image={inputs / 'cp/image'},cp-frame-events=1")
+        (run / "cp/cp-uart.log").write_text("Running Task: CAM_VD_SEQUENCE (tid:0xad)\r\n"
+                                            "[Exception Syndrome]\r\ncause: 4(data abort)\r\n")
         (run / "cp/qemu.out").write_text(
+            "cp-loader1: write=1 address=0xfe98a000 bytes=3840\n"
+            "a6700-cp-link: ERROR: example\n"
             "cp-frame-events: phase 1 clocks, delay 2 ns, period 3 ns\n" + self.log)
         report = observe.report(trace_dir, run)
+        self.assertEqual(report["cp_exception"], {"task": "CAM_VD_SEQUENCE", "cause": "4(data abort)"})
+        self.assertEqual(report["cp_link_errors"], ["example"])
+        self.assertEqual(report["loader1_writes"], [{"write": 1, "address": "0xfe98a000", "bytes": 3840}])
         self.assertEqual(report["frame_feed"], self.trace["frame_feed"])
         self.assertEqual(report["frame_events"]["timing"][0]["period_ns"], 3)
         self.assertNotIn(str(self.feed), json.dumps(report))

@@ -145,6 +145,9 @@ CP = {
     "opd_pre": (0xbc5bf2,), "opd_submit": (0x329682,),
     "opd_start_core1": (0x801a70,), "opd_start_core2": (0x801a7c,),
     "opd_core1_result": (0x8ce55e,), "opd_core2_result": (0x8ce730,),
+    "opd_core1_ack": (0x8018de,), "opd_core2_ack": (0x8018f6,),
+    "opd_wait_result": (0x3272c6,), "opd_job_result": (0x3296c4,),
+    "opd_raw_status": (0x322a0c,),
     "opd_grid_decode": (0x322ace,), "opd_grid_read": (0x366c5e,),
     "opd_output": (0x328c08,), "opd_staging": (0x328c5a,),
     "opd_decode": (0x322978, 2, 1), "opd_status": (0x322ab2,),
@@ -366,7 +369,8 @@ def decode(event, registers, words):
         return {"address": hex(registers[2]), "status": hex(words[0])}
     if event in ("cam_step_request", "cam_step_acquire", "cam_step_primary", "cam_step_fallback",
                  "idt_update_lock", "idt_resource", "opd_status", "opd_publish",
-                 "opd_core1_result", "opd_core2_result"):
+                 "opd_core1_result", "opd_core2_result", "opd_core1_ack", "opd_core2_ack",
+                 "opd_wait_result", "opd_job_result", "opd_raw_status"):
         return registers[0]
     if event in ("idt_update", "opd_staging"):
         return hex(registers[0])
@@ -512,6 +516,16 @@ def events(path):
     return result
 
 
+def cp_exception(run):
+    """A virtual sensor clock can continue after the guest enters its exception monitor."""
+    uart = (run / "cp/cp-uart.log").read_text(errors="replace")
+    before, marker, after = uart.rpartition("[Exception Syndrome]")
+    if marker:
+        task = re.findall(r"^Running Task: (\w+)", before, re.M)
+        cause = re.search(r"^cause: (.*)$", after, re.M)
+        return {"task": task[-1] if task else None, "cause": cause[1] if cause else None}
+
+
 def report(directory, run):
     result = {side: events(directory / f"{side}.log") for side in ("ap", "cp")}
     result["firmware"] = {path.name: digest for path, digest, _, _ in IMAGES}
@@ -526,6 +540,13 @@ def report(directory, run):
         result["input"]["custom"] = manifest.get("custom", manifest["slot7"]["kind"] != "stock")
         result["scripted_adam"] = "adam-stub-status=" in cmd
         log = (run / "cp/qemu.out").read_text(errors="replace")
+        result["dfs_clock"] = "cp-dfs-clock=on" in cmd
+        result["cp_exception"] = cp_exception(run)
+        result["cp_link_errors"] = re.findall(r"^a6700-cp-link: ERROR: (.*)$", log, re.M)
+        result["loader1_writes"] = [
+            {"write": int(n), "address": addr, "bytes": int(length)}
+            for n, addr, length in re.findall(
+                r"^cp-loader1: write=(\d+) address=(0x[0-9a-f]+) bytes=(\d+)$", log, re.M)]
         result["frame_feed"] = feed_ticks(log)
         result["opd_completions"] = opd_completions(log)
         if "cp-frame-events=" in cmd:
@@ -908,7 +929,8 @@ def live_preview(run, require_running_feed=False):
             "fdt_mode": read(0x19500b8, 1)[0],
             "iif_control": [hex(unpack_from("<I", read(0xf3480000 + offset, 1))[0])
                             for offset in (0, 0x10, 0x50)] if has_feed else None,
-            "feed_window": feed_window(first, counter, require_running_feed) if has_feed else None}
+            "feed_window": feed_window(first, counter, require_running_feed) if has_feed else None,
+            "cp_exception": cp_exception(run)}
 
 
 if __name__ == "__main__":
