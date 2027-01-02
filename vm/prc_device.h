@@ -99,6 +99,13 @@ static void cp_prc_complete(void *opaque)
                                 pixels, bytes) != MEMTX_OK) {
             return;
         }
+        if (i == 0 && (cp_prc.completed < 64 || is_power_of_2(cp_prc.completed + 1))) {
+            g_autofree char *sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256, pixels, bytes);
+
+            error_printf("cp-prc-plane: host_us=%" PRId64 " sequence=%" PRIu64
+                         " base=0x%x bytes=%zu sha256=%s\n", g_get_monotonic_time(),
+                         cp_prc.sequence, cp_prc.base, bytes, sha);
+        }
     }
     cp_prc.completed++;
     if (cp_prc.completed <= 8 || is_power_of_2(cp_prc.completed)) {

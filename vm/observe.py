@@ -87,7 +87,11 @@ CP = {
     "power_down": (0x15cd90,), "power_down_result": (0x68ae62,),
     "power_down_error": (0x15bc14,), "wake_check": (0x15c918,), "wake_driver": (0x153c64,),
     "power_down_latch": (0x15e4a6,), "wake_submit": (0x15c964,), "wake_dispatch": (0x154700,),
-    "wake_irq": (0x153df8,), "wake_release": (0x688794,), "driver_timeout": (0x153e4a,),
+    "wake_queued": (0x153c8e,), "wake_pin_low": (0x1552c4,),
+    "adam_phase_advance": (0x153df8,), "adam_resource_release": (0x688794,),
+    "adam_resource_event": (0x153d4c,), "adam_command_queue": (0x68751e, 0, 28),
+    "frame_job": (0x15ca18, 0, 2), "frame_job_result": (0x15ca1c,),
+    "frame_job_callback": (0x68ae3a,), "driver_timeout": (0x153e4a,),
     "driver_salvage": (0x154822,),
     "driver_failed": (0x153832,), "driver_reply": (0x1539bc, 0, 14),
     "af_on_irq": (0xb76dec,), "af_on_level": (0xb76e08,),
@@ -314,6 +318,22 @@ def build():
 
 
 def decode(event, registers, words):
+    if event == "adam_resource_event":
+        return registers[:2]
+    if event in ("wake_queued", "wake_dispatch", "adam_resource_release",
+                 "frame_job_result", "frame_job_callback", "driver_salvage"):
+        return registers[0]
+    if event == "adam_command_queue" and len(words) >= 7:
+        job, command, callback, count, op, addr, size = words[:7]
+        row = {"id": job, "type": command, "callback": hex(callback)}
+        if command in (0, 4):
+            row["request"] = [op, addr, size, 0]
+        if command in (0, 8, 13) and len(words) >= 7 + 3 * count:
+            row["copies"] = [{"cp": hex(words[i]), "adam": hex(words[i + 1]), "bytes": words[i + 2]}
+                             for i in range(7, 7 + 3 * count, 3)]
+        return row
+    if event == "frame_job" and words:
+        return [hex(word) for word in words]
     if event in ("adam_app_request", "archive_request") and words:
         return b"".join(w.to_bytes(4, "little") for w in words).split(b"\0", 1)[0].decode("ascii")
     if event == "dic_send" and words:
@@ -495,10 +515,20 @@ def clock_samples(rows):
     return frames
 
 
+WAKE_SEQUENCE = [
+    ["wake_submit", None], ["wake_driver", None], ["wake_queued", 0],
+    ["wake_dispatch", 14], ["adam_gpio_event", 14], ["adam_gpio_other", [9, 11]],
+    ["wake_pin_low", None], ["adam_gpio_irq", None], ["adam_gpio_callback", 0],
+    ["adam_resource_event", [2, 0]], ["adam_resource_release", 0x26],
+]
+WAKE_EVENTS = {event for event, _ in WAKE_SEQUENCE} | {"driver_timeout", "driver_salvage"}
+
+
 def events(path):
     counts, samples, totals, order = {}, {}, {}, []
     ec_writers, sensor_writers = {}, {}
     handshake = []
+    wake = []
     dfs = []
     clock = []
     for line in path.read_text().splitlines():
@@ -535,7 +565,12 @@ def events(path):
                      "vd_cam_result") and int(number) <= 64:
             clock.append((event, int(number), *values[:2]))
         sample = decode(event, values[:4], values[4:])
-        if event == "opd_grid_decode" and sample is not None:
+        # A release is also queued on a timeout. Preserve the intervening
+        # shared GPIO and resource events, including their argument order.
+        if ((event == "wake_submit" and not wake) or
+                (wake and wake[-1] != WAKE_SEQUENCE[-1] and event in WAKE_EVENTS)):
+            wake.append([event, sample])
+        if event in ("opd_grid_decode", "adam_command_queue") and sample is not None:
             sample["host_us"] = int(host_us)
         if event in ("dfs_scu_request", "dfs_scu_start", "dfs_scu_compare", "dfs_scu_poll",
                      "dfs_notify", "dfs_command", "dfs_set_fixed", "dfs_continue"):
@@ -550,6 +585,8 @@ def events(path):
         result["dfs"] = dfs
     if handshake:
         result["handshake"] = handshake
+    if wake:
+        result["wake"] = wake
     if clock:
         result["clock"] = clock_samples(clock)
     if ec_writers:
@@ -601,6 +638,17 @@ def report(directory, run):
             {"completed": int(n), "sequence": int(seq), "base": base}
             for n, seq, base in re.findall(
                 r"^cp-prc: completed=(\d+) sequence=(\d+) base=(0x[0-9a-f]+)$", log, re.M)]
+        result["prc_planes"] = [
+            {"host_us": int(t), "sequence": int(seq), "base": base,
+             "bytes": int(n), "sha256": sha}
+            for t, seq, base, n, sha in re.findall(
+                r"^cp-prc-plane: host_us=(\d+) sequence=(\d+) base=(0x[0-9a-f]+) "
+                r"bytes=(\d+) sha256=([0-9a-f]{64})$", log, re.M)]
+        result["adam_writes"] = [
+            {"host_us": int(t), "address": addr, "bytes": int(n), "sha256": sha}
+            for t, addr, n, sha in re.findall(
+                r"^adam-dma: host_us=(\d+) address=(0x[0-9a-f]+) bytes=(\d+) "
+                r"sha256=([0-9a-f]{64})$", log, re.M)]
         if "cp-frame-events=" in cmd:
             result["frame_events"] = {
                 "initial_mask": int(re.search(r"cp-frame-events=(\d+)", cmd)[1]),
@@ -756,6 +804,19 @@ def require_power_down(trace):
     if (cp["samples"].get("power_down_result", [])[:1] != [0] or
             cp["hits"].get("power_down_error") != 0):
         raise ValueError("CP PowerDown failed")
+
+
+def require_wake(trace):
+    """Check the first frame-triggered wake through the CP's GPIO worker."""
+    require_power_down(trace)
+    cp = trace["cp"]
+    steps = ["power_down_result", "frame_enqueue_return", "wake_submit"]
+    if ([hit for hit in cp["first_hits"] if hit in steps] != steps or
+            cp["samples"].get("frame_enqueue_return", [])[:1] != [1] or
+            cp["hits"].get("adam_gpio_irq", 0) < 3 or
+            trace["completion"][7:9] != ["P9.11 wake pulse", "P17.0 high wake=1"] or
+            cp.get("wake") != WAKE_SEQUENCE):
+        raise ValueError("Missing frame-triggered Adam wake pulse, interrupt or successful release")
 
 
 def require_af_keys(trace):
@@ -1096,6 +1157,8 @@ if __name__ == "__main__":
                       help="Require a matching SCU mode, native fixed notification and capture continuation")
     read.add_argument("--require-camcore", action="store_true",
                       help="Require repeated native L0 delivery without layer errors or a CP stop")
+    read.add_argument("--require-wake", action="store_true",
+                      help="Require Adam PowerDown and the first frame-triggered GPIO wake")
     read.add_argument("--require-prc", action="store_true",
                       help="Require CamCore, PRC completion and matching native frame descriptors")
     read.add_argument("--require-opd-job", action="store_true",
@@ -1121,6 +1184,8 @@ if __name__ == "__main__":
             require_power_down(trace)
         elif options.require_load:
             require_load(trace)
+        if options.require_wake:
+            require_wake(trace)
         if options.require_frame_clock:
             require_frame_clock(trace)
         if options.require_dfs:
