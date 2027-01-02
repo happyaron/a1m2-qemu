@@ -7,6 +7,7 @@ A Linux lab for the ILCE-1M2 4.00 application processor (AP) and camera processo
 | Goal | Start here |
 | --- | --- |
 | Understand the architecture and last preview stall | [Bring-up notes](docs/bring-up.md) |
+| Investigate native sensor delivery | [Frame feed](docs/frame-feed.md) |
 | Boot stock 4.00 and verify the guest dictionary | [Quick start](#quick-start) |
 | Test a separately prepared partition | [Custom profile](#custom-profile) |
 | Trace boot, replay Adam commands or inspect live CP state | [Recognition experiments](docs/recognition.md) |

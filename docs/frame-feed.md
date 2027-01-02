@@ -1,0 +1,18 @@
+# Camera frame delivery in the paired VM
+
+The goal is to make the unmodified camera processor (CP) consume successive frames and issue its own recognition work. The [RGB diagnostic](rgb.md) exercises a separate guest application. Its annotated display cannot tell us whether the native path ran.
+
+## Design and success criteria
+
+1. **Trace control flow.** Observe the camera step, image detector table (IDT) parameter update and dispatch, optical detector (OPD) buffer changes and exposure sequence. Compare the same shooting mode with the feed disabled and enabled. Keep the camera firmware in charge of state transitions.
+2. **Clock the source.** Start with two distinguishable RGB24 frames and loop them in virtual time. Latch a frame on an armed image-input (IIF) event. Record its sequence, virtual time and content identity independently of the guest. A source tick alone proves only that the device saw input.
+3. **Deliver measurements.** Identify the interface the CP actually programs. Respect its enable bits, destination, format, pitch, ownership and acknowledgment. Publish a result only when a request exists. Check that the CP itself updates the OPD output, advances the exposure sequence and finishes its preview transition. A result or completion written directly into the firmware's private control structures would invalidate the test.
+4. **Prove native consumption.** Match at least two distinct source frames to the guest's own inputs. Check the wake, submission and result paths separately. Stop or withhold the source to test that progress depends on it. A moving preview is insufficient evidence of AF.
+
+Run the stock 17-network control first. Keep the optional R6 graph and phase-detection experiments separate until the stock path works. RGB cannot uniquely determine a physical pair of phase-detection samples. Any synthetic displacement must be labeled as a test input.
+
+## Baseline
+
+[COMPUTED] With frame-event mask 3, empty mount and IDT preload, an earlier paired shooting run reached preview step 39 of 40. The selected mask was `0x897f`. Only channel 2 disagreed, requesting `0x307` and reporting `0x326`. Both OPD buffers showed status `0x08` and zero metadata. That status is also an initialization value. It cannot identify the failing peripheral by itself.
+
+Keep all frame files and logs private. See [the paired session procedure](recognition.md) for the boot and control checks.
