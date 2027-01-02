@@ -779,6 +779,29 @@ def require_dfs(trace):
     raise ValueError(f"Incomplete DFS transition, waiting for {stage}")
 
 
+def require_camcore(trace):
+    """Require repeated native L0 delivery and check how the paired run ended."""
+    cp = trace["cp"]
+    if not cp["final_counts"] or "cp_exception" not in trace:
+        raise ValueError("CamCore verification requires a stopped trace and its --run")
+    steps = ["cam_pig_start_enable", "cam_l0_arm", "cam_pig_ack", "cam_pig_irq",
+             "cam_pig_dispatch", "cam_l0_callback", "cam_l0_signal", "cam_l0_poll"]
+    if [hit for hit in cp["first_hits"] if hit in steps] != steps:
+        raise ValueError("Missing or out-of-order PIG start and L0 callback")
+    samples = cp["samples"]
+    for name, value in (("cam_l0_arm", {"group": 62, "mask": "0xfffffffe"}),
+                        ("cam_l0_signal", {"group": 62, "mask": "0x1"}),
+                        ("cam_l0_poll", 0)):
+        rows = samples.get(name, [])
+        if len(rows) < 2 or any(row != value for row in rows):
+            raise ValueError(f"Missing or incorrect repeated L0 event at {name}")
+    for name in ("cam_l0_lost", "cam_l2_error", "cam_refresh_limit"):
+        if cp["hits"].get(name) != 0:
+            raise ValueError(f"CamCore failure or missing probe at {name}")
+    if trace["cp_exception"] or trace["cp_link_errors"]:
+        raise ValueError("CP exception or link failure during CamCore run")
+
+
 def require_opd_job(trace):
     """Check guest dispatch and one synthetic raw grid, independently of its consumption."""
     steps = ["dfs_continue", "fdt_update", "idt_update", "idt_params_copy",
@@ -990,6 +1013,8 @@ if __name__ == "__main__":
                       help="Require IIF interrupt service and a released VD_CamOut wait")
     read.add_argument("--require-dfs", action="store_true",
                       help="Require a matching SCU mode, native fixed notification and capture continuation")
+    read.add_argument("--require-camcore", action="store_true",
+                      help="Require repeated native L0 delivery without layer errors or a CP stop")
     read.add_argument("--require-opd-job", action="store_true",
                       help="Require native OPD dispatch and a device grid write in --run")
     read.add_argument("--require-feed", type=Path, metavar="FILE",
@@ -1015,6 +1040,8 @@ if __name__ == "__main__":
             require_frame_clock(trace)
         if options.require_dfs:
             require_dfs(trace)
+        if options.require_camcore:
+            require_camcore(trace)
         if options.require_opd_job:
             require_opd_job(trace)
         if options.require_feed:

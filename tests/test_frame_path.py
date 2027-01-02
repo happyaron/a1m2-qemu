@@ -132,6 +132,27 @@ class CameraProbeTests(unittest.TestCase):
                          {"tag": "0x24100000", "descriptor": ["0x1", "0x0", "0x264121", "0x0", "0x4"]})
         self.assertEqual(observe.decode("cam_l2_error", [0, 0x2a06, 0, 0], []), "0x2a06")
 
+    def test_camcore_requires_repeated_native_delivery_and_clean_stop(self):
+        order = ["cam_pig_start_enable", "cam_l0_arm", "cam_pig_ack", "cam_pig_irq",
+                 "cam_pig_dispatch", "cam_l0_callback", "cam_l0_signal", "cam_l0_poll"]
+        samples = {"cam_l0_arm": [{"group": 62, "mask": "0xfffffffe"}] * 2,
+                   "cam_l0_signal": [{"group": 62, "mask": "0x1"}] * 2,
+                   "cam_l0_poll": [0, 0]}
+        errors = {"cam_l0_lost": 0, "cam_l2_error": 0, "cam_refresh_limit": 0}
+        cp = {"first_hits": order, "final_counts": True, "samples": samples, "hits": errors}
+        trace = {"cp": cp, "cp_exception": None, "cp_link_errors": []}
+        observe.require_camcore(trace)
+        for change in ({"final_counts": False}, {"first_hits": order[:-2] + order[-2:][::-1]},
+                       {"samples": samples | {"cam_l0_poll": [0, 0xffffffce]}},
+                       {"samples": samples | {"cam_l0_signal": samples["cam_l0_signal"][:1]}},
+                       {"hits": {}}, *({"hits": errors | {name: 1}} for name in errors)):
+            with self.subTest(change), self.assertRaises(ValueError):
+                observe.require_camcore(trace | {"cp": cp | change})
+        for bad in ({"cp": cp}, trace | {"cp_exception": {"task": "CAM_VD_SEQUENCE"}},
+                    trace | {"cp_link_errors": ["read failed"]}):
+            with self.assertRaises(ValueError):
+                observe.require_camcore(bad)
+
     def test_capture_refresh_keeps_arm_poll_and_signal_distinct(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as work:
             log = Path(work) / "cp.log"
