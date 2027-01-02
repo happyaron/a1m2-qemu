@@ -102,6 +102,26 @@ def configure_frame_clock(qtest):
 
 @unittest.skipUnless(QEMU.is_file(), "QEMU has not been built")
 class FrameDeviceTests(unittest.TestCase):
+    def test_sensor_continues_without_raising_an_unarmed_receiver_irq(self):
+        scratch = Path(__file__).resolve().parents[1] / ".tmp"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            source = Path(directory) / "frames.rgb"
+            source.write_bytes(b"".join(pattern_frames()))
+            with QTest(directory, f"cp-frame-source={source},cp-frame-events=3") as qtest:
+                configure_frame_clock(qtest)
+                qtest.step(PERIOD_NS + PHASE_NS)
+                qtest.writel(IIF + 0x48, 1)
+                qtest.writel(IIF, 0x50)
+                qtest.writel(IIF + 0x10, 0x10)
+                for _ in range(2):
+                    qtest.step(PERIOD_NS)
+                    self.assertEqual(qtest.readl(IIF + 0x48), 0)
+                self.assertEqual([tick["index"] for tick in qtest.feed()], [0, 1, 0])
+                qtest.writel(SGC, 0)
+                qtest.step(2 * PERIOD_NS)
+                self.assertEqual(len(qtest.feed()), 3)
+
     def test_frame_latch_backpressure_w1c_and_loop(self):
         scratch = Path(__file__).resolve().parents[1] / ".tmp"
         scratch.mkdir(exist_ok=True)

@@ -26,7 +26,7 @@
  static void cp_iif_update(void)
  {
      uint32_t *r = cp_iif->r;
-@@ -8895,7 +8900,10 @@
+@@ -8898,7 +8903,10 @@
      if (s->cp_idt_sa) {
          MemoryRegion *sa_mr = cp_create_regs(sysmem, "cp-idt-sa", CP_SA_BASE, 0x1000, false);
  
@@ -38,7 +38,7 @@
          cp_sa_create(sa_mr, gic);
      }
      if (s->cp_disp_latch) {
-@@ -9156,6 +9164,9 @@
+@@ -9159,6 +9167,9 @@
      }
      if (s->frame_source) {
          cp_frame_open(s);

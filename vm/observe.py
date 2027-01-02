@@ -10,6 +10,7 @@ from struct import pack, unpack_from
 import subprocess
 import sys
 import tempfile
+import time
 
 if __package__:
     from .adam_params import TRANSFER_SHA256
@@ -160,6 +161,17 @@ CP = {
     "capture_select": (0x5261c6,), "capture_compare": (0x5262da,),
     "capture_alternate": (0x52682e,), "capture_mode_word": (0x50af1a,),
     "capture_handler": (0xbbeebe,),
+    # VD_CAM two-frame callback. Record the decisions leading to the
+    # direct and deferred IDT paths separately from the enqueue.
+    "vd2_entry": (0x513b64,), "vd2_blocked": (0x513c2a,),
+    "vd2_stage": (0x513d60,), "vd2_mode": (0x513ee2,),
+    "vd2_countdown": (0x513ef8,), "vd2_prepare": (0x5144f0,),
+    "vd2_matching": (0x514508,), "vd2_acquire5": (0x514550,),
+    "vd2_acquire2": (0x5145c8,), "vd2_acquire21": (0x51464c,),
+    "vd2_retry": (0x513f86,), "vd2_ready": (0x51432c,),
+    "vd2_clear_idt": (0x514354,), "vd2_acquire3": (0x514c40,),
+    "vd2_idt_enabled": (0x51480a,), "vd2_idt_deferred": (0x51483c,),
+    "vd2_idt_direct": (0x514846,),
     "hs_drive": (0x509d50,), "hs_first": (0x509d9a,), "hs_second": (0x509dec,),
     "fdt_update": (0x532d24,), "fdt_gate": (0x532d72,), "fdt_clear": (0x532f44,),
     "fdt_geom": (0x533064,), "fdt_mode": (0x53307c,),
@@ -298,6 +310,9 @@ def decode(event, registers, words):
         return result
     if event == "capture_mode_word":
         return hex(registers[1])
+    if event.startswith("vd2_") and event not in (
+            "vd2_entry", "vd2_clear_idt", "vd2_idt_deferred", "vd2_idt_direct"):
+        return registers[0]
     if event in ("capture_busy", "capture_enabled"):
         return registers[1]
     if event in ("capture_wait", "capture_resource", "capture_inhibit",
@@ -727,8 +742,21 @@ def capture_sample(read):
             "inhibit": read(0x1a073a4, 1)[3]}
 
 
-def live_preview(run):
-    """Read only fixed RAM locations and the timing mask, without pausing the guest."""
+def feed_window(first, counter, require):
+    """Distinguish a running source from frames latched before a mode switch."""
+    last = counter()
+    if require:
+        deadline = time.monotonic() + 5
+        while last < first + 2:
+            if time.monotonic() >= deadline:
+                raise ValueError("Fewer than two source frames during the preview sample")
+            time.sleep(0.1)
+            last = counter()
+    return {"first": first, "last": last, "advanced": last - first}
+
+
+def live_preview(run, require_running_feed=False):
+    """Sample RAM and sensor timing without pausing the guest."""
     sys.path.insert(0, str(EMU / "tools"))
     from emu_lib import hmp, hmp_clean_lines
     cmd = (run / "cp/cmd.txt").read_text()
@@ -743,6 +771,14 @@ def live_preview(run):
         values = [int(v, 16) for line in lines for v in line.split()[1:]]
         return pack(f"<{words}I", *values)
 
+    def counter():
+        value, = hmp_clean_lines(hmp("qom-get /machine cp-frame-sequence", sock))
+        return int(value)
+
+    has_feed = "cp-frame-source=" in cmd
+    if require_running_feed and not has_feed:
+        raise ValueError("This session was started without --feed")
+    first = counter() if has_feed else None
     mask, = hmp_clean_lines(hmp("qom-get /machine cp-frame-events", sock))
     block = read(0x1937d58, 25)
     lens = read(0x18ed744, 16)
@@ -791,7 +827,10 @@ def live_preview(run):
             "ec_latch": hex(unpack_from("<H", read(0x1f20c94, 1), 2)[0]),
             "ec_report": hex(unpack_from("<H", read(0x1613d98, 1))[0]),
             "ec_hs_count": unpack_from("<H", read(0x1f2063c, 1), 2)[0],
-            "fdt_mode": read(0x19500b8, 1)[0]}
+            "fdt_mode": read(0x19500b8, 1)[0],
+            "iif_control": [hex(unpack_from("<I", read(0xf3480000 + offset, 1))[0])
+                            for offset in (0, 0x10, 0x50)] if has_feed else None,
+            "feed_window": feed_window(first, counter, require_running_feed) if has_feed else None}
 
 
 if __name__ == "__main__":
@@ -800,6 +839,8 @@ if __name__ == "__main__":
     actions.add_parser("build")
     preview = actions.add_parser("preview", help="Sample the live CP preview transition over local HMP")
     preview.add_argument("run", type=Path)
+    preview.add_argument("--require-running-feed", action="store_true",
+                         help="Require two new source ticks during this live sample")
     read = actions.add_parser("report")
     read.add_argument("trace", type=Path)
     read.add_argument("--run", type=Path, help="Matching paired VM run directory")
@@ -820,7 +861,7 @@ if __name__ == "__main__":
     if options.action == "build":
         build()
     elif options.action == "preview":
-        print(json.dumps(live_preview(options.run), indent=2))
+        print(json.dumps(live_preview(options.run, options.require_running_feed), indent=2))
     else:
         trace = report(options.trace, options.run)
         if options.require_af_keys:

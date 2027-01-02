@@ -2,11 +2,22 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from vm import observe
 
 
 class CameraProbeTests(unittest.TestCase):
+    def test_running_feed_requires_progress_after_sampling_starts(self):
+        with patch.object(observe.time, "sleep"):
+            ticks = iter([100, 101, 102])
+            self.assertEqual(observe.feed_window(100, ticks.__next__, True),
+                             {"first": 100, "last": 102, "advanced": 2})
+        with patch.object(observe.time, "monotonic", side_effect=[0, 6]):
+            with self.assertRaisesRegex(ValueError, "Fewer than two"):
+                observe.feed_window(100, lambda: 100, True)
+        self.assertEqual(observe.feed_window(100, lambda: 100, False)["advanced"], 0)
+
     def test_capture_descriptor_and_gate_snapshot(self):
         memory = {0x16126e0: bytes(48) + bytes.fromhex("41302010") + bytes(8) + bytes([2, 0, 0, 0]),
                   0x1612b70: bytes([0, 0, 1, 0, 0, 1, 0, 0]),

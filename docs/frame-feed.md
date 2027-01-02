@@ -5,7 +5,7 @@ The goal is to make the unmodified camera processor (CP) consume successive fram
 ## Design and success criteria
 
 1. **Trace control flow.** Observe the camera step, image detector table (IDT) parameter update and dispatch, optical detector (OPD) buffer changes and exposure sequence. Compare the same shooting mode with the feed disabled and enabled. Keep the camera firmware in charge of state transitions.
-2. **Clock the source.** Start with two distinguishable RGB24 frames and loop them in virtual time. Latch a frame on an armed image-input (IIF) event. Record its sequence, virtual time and content identity independently of the guest. A source tick alone proves only that the device saw input.
+2. **Clock the source.** Start with two distinguishable RGB24 frames and loop them in virtual time. Latch a frame on each running CamV and SGC cycle at the programmed input phase. Respect pending image-input (IIF) acknowledgments. Record its sequence, virtual time and content identity independently of the guest. A source tick alone proves only that the device saw input.
 3. **Deliver measurements.** Identify the interface the CP actually programs. Respect its enable bits, destination, format, pitch, ownership and acknowledgment. Publish a result only when a request exists. Check that the CP itself updates the OPD output, advances the exposure sequence and finishes its preview transition. A result or completion written directly into the firmware's private control structures would invalidate the test.
 4. **Prove native consumption.** Match at least two distinct source frames to the guest's own inputs. Check the wake, submission and result paths separately. Stop or withhold the source to test that progress depends on it. A moving preview is insufficient evidence of AF.
 
@@ -50,14 +50,16 @@ Rebuild with `vm/build.sh` and `python3 -B vm/observe.py build`. The [recognitio
 vm/session.sh status
 vm/session.sh --adam --trace start --frame-events 3 --front-lens-off --idt --idt-sa --feed private/pair.rgb
 # Operate the running camera, then set run_dir and trace_dir from THIS start.
-python3 -B vm/observe.py preview "$run_dir" > private/feed-preview.json
+python3 -B vm/observe.py preview "$run_dir" --require-running-feed > private/feed-preview.json
 vm/session.sh --adam --trace stop
 python3 -B vm/observe.py report "$trace_dir" --run "$run_dir" \
   --require-power-down --require-mount --require-idt --require-frame-clock \
   --require-feed private/pair.rgb > private/feed-report.json
 ```
 
-Omit `--require-feed` for the control. `--idt-sa` enables the SA peripheral independently of the IDT preload. The source is optional and needs frame-event bit 0. Use an immutable local file with no commas in its path. QEMU maps the file read-only and loops from index 0. A pending IIF interrupt retains the current frame until the guest acknowledges it. The `frame_feed` report samples the first eight latches, then powers of two. The feed check requires an acknowledged guest clock path plus increasing virtual timestamps and hashes matching two distinct source frames. A single still can loop but cannot pass the two-frame check.
+Omit both `--require-running-feed` and `--require-feed` for the control. `--idt-sa` enables the SA peripheral independently of the IDT preload. The source is optional and needs frame-event bit 0. Use an immutable local file with no commas in its path. QEMU maps the file read-only and loops from index 0. A pending IIF interrupt retains the current frame until the guest acknowledges it. The `frame_feed` report samples the first eight latches, then powers of two. The feed check requires an acknowledged guest clock path plus increasing virtual timestamps and hashes matching two distinct source frames. A single still can loop but cannot pass the two-frame check.
+
+Run the preview check **in the target shooting mode**. The read-only `cp-frame-sequence` property must advance by at least two during the sample, with up to five extra seconds for a slow host. Inspect `feed_window` alongside `iif_control`, which lists IIF offsets 0, 0x10 and 0x50. Movie P can disable the IIF start interrupt while CamV and SGC keep running. The sensor continues sampling independently in this case. Neither the live counter nor the file hashes establish guest pixel consumption.
 
 After building QEMU, run `python3 -B -m unittest discover -s tests -p test_frame_device.py` for a firmware-free device test. It drives the registers through QEMU's stdio qtest interface with the CPUs stopped. It checks virtual timing, interrupt acknowledgment, frame ownership and wraparound.
 

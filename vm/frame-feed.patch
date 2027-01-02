@@ -76,17 +76,29 @@
  static void cp_iif_update(void)
  {
      uint32_t *r = cp_iif->r;
-@@ -5146,6 +5208,9 @@
-     if ((mask & 1) && (r[0] & r[0x10 / 4] & r[0x50 / 4] & 1) &&
-         (cp_sgc1->r[0] & 1) &&
+@@ -5143,11 +5205,17 @@
+     }
+     /* Registers set at 0x7ddd02/0x7ddd0c. IIF start is armed by
+      * 0x26f8e0 and acknowledged at 0x7dbf00 on INTID 48. */
+-    if ((mask & 1) && (r[0] & r[0x10 / 4] & r[0x50 / 4] & 1) &&
+-        (cp_sgc1->r[0] & 1) &&
++    if ((mask & 1) && (cp_sgc1->r[0] & 1) &&
          (cp_sgc1->r[0x10 / 4] & 1) && (cp_sgc1->r[0x0c / 4] & BIT(16))) {
+-        r[0x48 / 4] |= 1;
+-        cp_iif_update();
++        /* CamV and SGC continue when the guest disables IIF start.
++         * Keep the source running without inventing a receiver IRQ. */
 +        if (cp_frame_board->frame_file && !(r[0x48 / 4] & 1)) {
 +            cp_frame_latch(cp_frame_board, now);
 +        }
-         r[0x48 / 4] |= 1;
-         cp_iif_update();
++        if (r[0] & r[0x10 / 4] & r[0x50 / 4] & 1) {
++            r[0x48 / 4] |= 1;
++            cp_iif_update();
++        }
      }
-@@ -9084,11 +9149,14 @@
+     /* CP 0x5240ac installs DummyCamOutV and CamOutV. Use the guest's
+      * own channel selection, timestamp domain, mask and acknowledge. */
+@@ -9084,11 +9152,14 @@
                  b = a6700_snap_register("cp-frame-events", 0, &s->frame_events,
                                          sizeof(s->frame_events));
                  a6700_snap_timer(b, cp_frame_timer);
@@ -102,10 +114,16 @@
      if (s->zpd_window) {
          /*
           * [A] cp-zpd-window: exactly the one measured ZPD CamCore page
-@@ -9676,6 +9744,25 @@
+@@ -9676,6 +9747,31 @@
      SONY_A6700_CP_MACHINE(obj)->zpd_window = value;
  }
  
++static void cp_get_frame_sequence(Object *obj, Visitor *v, const char *name,
++                                  void *opaque, Error **errp)
++{
++    visit_type_uint64(v, name, &SONY_A6700_CP_MACHINE(obj)->frame_sequence, errp);
++}
++
 +static char *cp_get_frame_source(Object *obj, Error **errp)
 +{
 +    SonyA6700CpState *s = SONY_A6700_CP_MACHINE(obj);
@@ -128,14 +146,18 @@
  static void cp_get_frame_events(Object *obj, Visitor *v, const char *name,
                                  void *opaque, Error **errp)
  {
-@@ -10881,6 +10968,10 @@
+@@ -10881,6 +10977,14 @@
                                            "0xF5801000, 0xF5807000, "
                                            "0xF5808000..0xF580FFFF stay "
                                            "fail-closed (default: on (E9605), =off for a control)");
++    object_class_property_add(oc, "cp-frame-sequence", "uint64",
++                              cp_get_frame_sequence, NULL, NULL, NULL);
++    object_class_property_set_description(oc, "cp-frame-sequence",
++        "Number of source frames latched on the running CamV and SGC clocks");
 +    object_class_property_add_str(oc, "cp-frame-source", cp_get_frame_source,
 +                                  cp_set_frame_source);
 +    object_class_property_set_description(oc, "cp-frame-source",
-+        "Loop packed 640x480 RGB24 on new IIF starts (default off)");
++        "Loop packed 640x480 RGB24 on sensor clocks (default off)");
      object_class_property_add(oc, "cp-frame-events", "uint32",
                                cp_get_frame_events, cp_set_frame_events, NULL, NULL);
      object_class_property_set_description(oc, "cp-frame-events",
