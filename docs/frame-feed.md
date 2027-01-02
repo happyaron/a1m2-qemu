@@ -48,16 +48,18 @@ Rebuild with `vm/build.sh` and `python3 -B vm/observe.py build`. The [recognitio
 
 ```sh
 vm/session.sh status
-vm/session.sh --adam --trace start --frame-events 3 --front-lens-off --idt --idt-sa --feed private/pair.rgb
+vm/session.sh --adam --trace start --frame-events 7 --front-lens-off --idt --idt-sa --dfs-clock --feed private/pair.rgb
 # Operate the running camera, then set run_dir and trace_dir from THIS start.
 python3 -B vm/observe.py preview "$run_dir" --require-running-feed > private/feed-preview.json
 vm/session.sh --adam --trace stop
 python3 -B vm/observe.py report "$trace_dir" --run "$run_dir" \
   --require-power-down --require-mount --require-idt --require-frame-clock \
-  --require-feed private/pair.rgb > private/feed-report.json
+  --require-dfs --require-opd-job --require-feed private/pair.rgb > private/feed-report.json
 ```
 
-Omit both `--require-running-feed` and `--require-feed` for the control. `--idt-sa` enables the SA peripheral independently of the IDT preload. The source is optional and needs frame-event bit 0. Use an immutable local file with no commas in its path. QEMU maps the file read-only and loops from index 0. A pending IIF interrupt retains the current frame until the guest acknowledges it. The `frame_feed` report samples the first eight latches, then powers of two. The feed check requires an acknowledged guest clock path plus increasing virtual timestamps and hashes matching two distinct source frames. A single still can loop but cannot pass the two-frame check.
+Mask 7 includes the optional CamOutV route. Use mask 3 to compare without that route. Omit `--require-running-feed`, `--require-feed` and `--require-opd-job` for the no-source control. `--idt-sa` enables the SA peripheral independently of the IDT preload. The source is optional and needs frame-event bit 0. Use an immutable local file with no commas in its path. QEMU maps the file read-only and loops from index 0. A pending IIF interrupt retains the current frame until the guest acknowledges it. The `frame_feed` report samples the first eight latches, then powers of two. The feed check requires an acknowledged guest clock path plus increasing virtual timestamps and hashes matching two distinct source frames. A single still can loop but cannot pass the two-frame check.
+
+Check `cp_exception` in preview and report, and `cp_link_errors` in the report. A sensor can tick after a guest exception. A trace can also pass a stage check and record a later link failure. Use `loader1_writes` to see the first four writes to the upper RAM window and later samples at powers of two.
 
 Run the preview check **in the target shooting mode**. The read-only `cp-frame-sequence` property must advance by at least two during the sample, with up to five extra seconds for a slow host. Inspect `feed_window` alongside `iif_control`, which lists IIF offsets 0, 0x10 and 0x50. Movie P can disable the IIF start interrupt while CamV and SGC keep running. The sensor continues sampling independently in this case. Neither the live counter nor the file hashes establish guest pixel consumption.
 
@@ -83,7 +85,7 @@ The delay, paired completion, brightness scaling and secondary metric are assump
 
 The vertical task supplies a descriptor to its enqueue routine at `0x5294e0`. A null argument skips the enqueue. Compare `capture_mode_word` and `capture_handler` from the selector with `capture_descriptor` and `capture_enqueue`. The preview command also samples the current descriptor callback, enable, countdown and inhibit flags under `capture_queue`. A selected callback is evidence of scheduling only. Follow it through `idt_update` and `opd_submit` before attributing an empty result to the measurement device.
 
-## Stock 4.00 results in Movie P
+## Stock 4.00 controls in Movie P with the clock model off
 
 [COMPUTED] All three runs used the stock 17-network profile, an empty mount, the IDT preload and the SA register bank. The two feed runs used the default moving square. All ended at preview index 39 with channel 2 alone pending. Exposure requested `0x307` and reported `0x326`. The counts below cover sessions of different lengths and cannot measure frame rate.
 
@@ -102,8 +104,43 @@ The two-frame callback at `0x513b64` ran 1,532 times in the mask 3 feed test. Th
 | Evidence in the CP report | Meaning |
 | --- | --- |
 | `dfs_command` sampled only 1 | The dispatcher at `0x4fc8d6` received one command. Its table maps 4 to the fixed-mode handler at `0x4fc962`. |
-| `sensor_writers.dfs_state_write` | The CP wrote 0 at `0x4fc8f4` and 1 at `0x4fcf0a` to the low byte of the state word at `0x01225d5c`. |
+| `sensor_writers.dfs_state_write` | The CP wrote 0 at `0x4fc8f4` and 1 at `0x4fcf0a`. The observer tracks the low byte of the state word at `0x01225d5c`. |
 | `dfs_state`, `dfs_check` | The helper at `0xbb3fb4` compares this word with 2. Samples showed state 1 and a false result. |
 | `dfs_set_fixed`, `dfs_continue` | Both counts were zero. The fixed-mode handler contains a store of 2 at `0x4fc984`. |
 
-[INFERRED, medium confidence] Trace the producer of the fixed-mode notification and the corresponding acknowledgment across the AP, CP and power management device. The immediate branch is established. The reason the notification was absent is unresolved. The earlier exposure wait may also affect command scheduling. Preserve the guest's own state changes and verify the continuation before expecting a measurement. Only the firmware-free QEMU test driver has requested the synthetic grid so far. Native bird-eye AF remains unverified.
+## Clock readback
+
+[COMPUTED] With frame mask 3 and the source running, the CP sent the camera-ready acknowledgment and entered power management phase 4. At `0xca2cdc` it requested mode 1. At `0xca3ef4` it read back 0. The delayed comparison ran 57,021 times. All 84 capture checks returned early. The old SCU model set command-complete without updating the mode.
+
+The optional [SCU change](../vm/dfs-clock.patch) builds on the existing `cp-scu-cmd` device. The CP clears completion bits at `0xf1388f48`, writes its request to `0xf1388f54`, then strobes bit 0 of `0xf1388f50`. With `--dfs-clock`, the device copies the low eight mode bits into `0xf1388f58` before reporting completion. Bit 8 of the request controls synchronous waiting. It does not carry over to the busy bit in the result. Completion is instantaneous. Clock rates and switching latency are unmodeled.
+
+To reproduce the baseline, keep the same frame source and omit only `--dfs-clock` at startup and both `--require-dfs` and `--require-opd-job` at report time. Inspect `dfs_scu_request`, `dfs_scu_current`, `dfs_upm_phase` and `dfs_state` in the live preview. For the enabled run, `--require-dfs` checks the ordered records under `cp.dfs`. It requires the request, start, matching readback, outgoing and incoming command 4, the fixed handler, the native store of 2 at `0x4fc984` and a subsequent capture continuation. A command-complete bit or a snapshot of state 2 alone cannot pass.
+
+[COMPUTED] The first enabled run advanced through power management phases 1, 2, 3, 4 and 5. The CP observed mode 1 immediately, issued commands 1, 0 and 4, and wrote states 0, 1 and 2. All seven capture checks continued. Four IDT updates led to one dispatch. The guest started both measurement cores and the device wrote a grid at `0x33dc1800` from frame 1,584. The link then stopped during an AP transfer.
+
+`--require-opd-job` checks that the capture continuation preceded FDT and IDT updates, dispatch, native submission and both core starts. It also requires a device grid write with a nonzero source sequence in the paired log. It does not check decoding, publication or recognition.
+
+### Shooting transfer window
+
+[COMPUTED] The AP transferred a 3,840-byte chunk to `0xfe98a000` on the CP. The generic link had admitted only low DRAM. The 4.00 CP settings in `DmmCfg.bin` at offset `0x190` and the window table at `0xd88a80` agree on a 5 MiB region starting at `0xfe800000`. The machine already provides it as `cp.loader1` with `cp-loader=on`. The [transfer model](../vm/pcie-copy.patch) now accepts writes into that window when the entire transfer maps to direct RAM. Reads still use low DRAM.
+
+[COMPUTED] The next mask 3 run passed all 24 DFS checks, ran 12 IDT updates and had no link error. The synchronizer sampled state 1 eleven times. The guest repeatedly reset the parameters before dispatch. The CP UART then recorded a data abort in `CAM_VD_SEQUENCE`. The source counter continued to advance. This run did not produce a measurement.
+
+[COMPUTED] A mask 7 repeat confirmed successful writes to the same region, starting at `0xfe98a000`, `0xfe98af00` and `0xfe98be00`. There were 24 capture continuations, 13 IDT updates, one dispatch, and one raw grid from frame 1,583. Both OPD factor registers had bit 0 set and both interrupt masks read zero in the final snapshot. Neither core acknowledgment ran. The decoder and publisher did not run. A final mask snapshot alone cannot establish when the guest masked interrupts.
+
+### CamCore L0 and refresh
+
+[COMPUTED] Both runs with the RAM fix stopped at the firmware's own refresh retry limit in `CAM_VD_SEQUENCE`. When the counter reached 11, the firmware entered its exception handler. The checks below distinguish three reasons the firmware can request a refresh.
+
+| Observation | Interpretation |
+| --- | --- |
+| `cam_head_result`, `cam_l0_result`, `cam_iif_pre_result`, `cam_iif_post_result`, `cam_refresh_request` | Camera setup and start return codes, and an explicit request to refresh on error. |
+| `cam_l0_arm`, `cam_l0_signal`, `cam_l0_wait`, `cam_l0_poll`, `cam_l0_lost` | L0 start clears bit 0 of event group `0x3e`. The callback at `0xbc4950` signals that bit. A failed poll can request a refresh. |
+| `cam_refresh_flags` | A separate request from the camera status byte when bits in `0x81` are set. |
+| `cam_refresh_count`, `cam_refresh`, `cam_refresh_limit` | Retry count, recovery attempt and limit reached. |
+
+[COMPUTED] In a second mask 7 run the CP passed all 24 DFS checks again. It issued one job at frame 1,598. The 1,188 bytes at `0x33dc1800` matched the device log by SHA-256. The CP's grid boundaries were 0 through 11 horizontally and 0 through 9 vertically. Recomputing brightness records independently from both moving-square frames matched the three observed writes. Odd sequences used source index 0 and even sequences used index 1. These were separate runs with one job each. None reached `opd_publish` or `frame_input`.
+
+[COMPUTED] All 13 L0 starts returned zero and cleared the event bit. There were zero L0 signals and 11 failed polls with result `0xffffffce`. The refresh counter rose from 0 to 11. There were also 23 explicit refresh requests. The first preceded the first failed L0 poll. The pre-input result changed from zero to `0x208` on the second start. Camera head setup returned `0x2a06` on 11 later calls. The flag samples were zero.
+
+[INFERRED, medium confidence] Trace the first setup error and the CamCore L0 callback registration together. The callback at `0xbc4950` can be reached from the PIG start handler at `0x264120`. The run showed no layer interrupt enable at `0x26fb08` and no CAM0 interrupt. An absent interrupt alone cannot establish which peripheral should signal. Native bird-eye AF remains unverified.
