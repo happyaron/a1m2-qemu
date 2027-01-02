@@ -16,12 +16,12 @@ if __package__:
     from . import adam_list
     from .adam_params import TRANSFER_SHA256
     from .idt import DIGEST as IDT_DIGEST
-    from .prepare import ROOT, EMU, DEV
+    from .prepare import ROOT, EMU, DEV, SLOTS
 else:
     import adam_list
     from adam_params import TRANSFER_SHA256
     from idt import DIGEST as IDT_DIGEST
-    from prepare import ROOT, EMU, DEV
+    from prepare import ROOT, EMU, DEV, SLOTS
 
 LIB = DEV / "nflasha15_unpacked/lib"
 QEMU = EMU / "third_party/qemu-11.1.4"
@@ -94,6 +94,11 @@ CP = {
     "adam_resource_event": (0x153d4c,), "adam_command_queue": (0x68751e, 0, 28),
     "frame_job": (0x15ca18, 0, 2), "frame_job_result": (0x15ca1c,),
     "frame_job_callback": (0x68ae3a,), "driver_timeout": (0x153e4a,),
+    "adam_job_done": (0x153e30, 5, 10), "adam_job_alt": (0x153e8c, 5, 10),
+    "adam_list_callback": (0x68ae14,), "adam_list_continue": (0x15b67e, 1, 1),
+    "sema_handler": (0x401688, 1, 1), "sema_pointer": (0xa64d68,),
+    "sema_geometry": (0xa64d74,), "sema_valid": (0xa64e1a,),
+    "adam_list_end": (0x15cc40, 3, 1),
     "adam_spi_cmd": (0x155b04, 1, 7), "adam_spi_result": (0x15597c,),
     "adam_spi_start": (0x1636fc,), "adam_spi_header": (0x163860,),
     "adam_spi_data": (0x16397c,), "adam_spi_status": (0x163d2c,),
@@ -327,6 +332,16 @@ def build():
 
 
 def decode(event, registers, words):
+    if event in ("adam_job_done", "adam_job_alt") and len(words) >= 10:
+        row = decode("adam_command_queue", [], words[:10])
+        row["status"] = registers[0]
+        row["target"] = hex(registers[1])
+        if len(words) == 11:
+            row["destination"] = hex(words[7])
+            row["result_sha256"] = f"{words[10]:064x}"
+        return row
+    if event.startswith("sema_") or event in ("adam_list_callback", "adam_list_continue", "adam_list_end"):
+        return registers + words
     if event == "adam_spi_cmd" and len(words) == 7:
         return [*words[4:7], 0]
     if event == "adam_spi_result":
@@ -341,7 +356,7 @@ def decode(event, registers, words):
         row = {"id": job, "type": command, "callback": hex(callback)}
         if command in (0, 4):
             row["request"] = [op, addr, size, 0]
-        if command in (0, 8, 13) and len(words) >= 7 + 3 * count:
+        if command in (0, 8, 13, 0x24) and len(words) >= 7 + 3 * count:
             row["copies"] = [{"cp": hex(words[i]), "adam": hex(words[i + 1]), "bytes": words[i + 2]}
                              for i in range(7, 7 + 3 * count, 3)]
         return row
@@ -664,10 +679,14 @@ def report(directory, run):
                 r"sha256=([0-9a-f]{64})$", log, re.M)]
         result["adam_frame"] = first_adam_frame(result)
         result["adam_spi"] = re.findall(r"^adam-ssi: (.+)$", log, re.M)
+        result["scene"] = re.findall(r"^adam-scene: (.+)$", log, re.M)
+        result["sema"] = re.findall(r"^adam-sema: (.+)$", log, re.M)
         result["adam_pending"] = log.count("adam-stub: post-wake strobe, completion withheld")
         first_list = directory / "adam-list.bin"
         if first_list.exists():
-            result["adam_list"] = adam_list.decode(first_list.read_bytes(), result["adam_writes"][1:])
+            packet = first_list.read_bytes()
+            result["adam_list"] = adam_list.decode(packet, result["adam_writes"][1:])
+            result["adam_list_sha256"] = sha256(packet).hexdigest()
         if "cp-frame-events=" in cmd:
             result["frame_events"] = {
                 "initial_mask": int(re.search(r"cp-frame-events=(\d+)", cmd)[1]),
@@ -902,8 +921,73 @@ def require_adam_command(trace):
     if ([name for name in cp["first_hits"] if name in steps] != steps or
             cp["hits"]["adam_spi_irq"] < 3 or cp["hits"]["adam_spi_ready"] < 3 or
             cp["hits"]["adam_strobe"] < 3 or samples.get("adam_spi_result", [])[:1] != [0] or
-            samples["adam_gpio_event"][:4] != [6, 6, 14, 6] or not trace["adam_pending"]):
+            samples["adam_gpio_event"][:4] != [6, 6, 14, 6] or
+            not (trace["adam_pending"] or any(line.startswith("matched frame=") for line in trace.get("sema", [])))):
         raise ValueError("Missing SSI transfer, successful bus receipt or P0.6 launch")
+
+
+def require_sema(trace, execution):
+    """Compare the paired transfer with the isolated stock inference report."""
+    require_adam_command(trace)
+    if not execution.get("inference"):
+        raise ValueError("Expected a completed segmentation execution")
+    frame = trace["adam_frame"]["sha256"]
+    compact = execution["result_sha256"]
+    if (execution["graph"] != 5 or execution["graph_sha256"] != SLOTS[5]["sha256"] or
+            execution["list_sha256"] != trace["adam_list_sha256"] or execution["frame_sha256"] != frame or
+            execution["ack"] != [*adam_list.COMMAND[:3], 1] or execution["gpio_levels"] != [0]):
+        raise ValueError("Segmentation execution differs from the CP request")
+    expected = [f"matched frame={frame} result={compact}", "ack=1",
+                f"read bytes=2304 sha256={compact}"]
+    if trace["sema"] != expected or trace["cp"]["hits"]["adam_gpio_irq"] < 4:
+        raise ValueError("Missing matching segmentation completion or compact mask read")
+    destination = require_destination(trace, execution, 13, "0x10518840", 2304)
+    cp = trace["cp"]
+    samples = cp["samples"]
+    steps = ["sema_handler", "sema_pointer", "sema_geometry", "sema_valid"]
+    if ([k for k in cp["first_hits"] if k in steps] != steps or
+            samples["sema_handler"][0][0] != 0 or
+            samples["sema_handler"][0][4:] != [trace["adam_frame"]["frame_id"]] or
+            samples["sema_pointer"][0][1] != destination or
+            samples["sema_geometry"][0][1:3] != [64, 36] or
+            samples["sema_valid"][0][:3] != [3, 0xe0219, 1]):
+        raise ValueError("Missing valid 64x36 publication for the captured frame")
+
+
+def require_destination(trace, execution, kind, source, length):
+    """Confirm that the callback observed the requested bytes in CP memory."""
+    samples = trace["cp"]["samples"]
+    for job in samples["adam_command_queue"]:
+        if job["type"] != kind or job["callback"] != "0x68ae15" or len(job.get("copies", [])) != 1:
+            continue
+        data, = job["copies"]
+        if data["adam"] != source or data["bytes"] != length:
+            continue
+        for done in samples.get("adam_job_done", []):
+            if (done["id"] == job["id"] and done["target"] == job["callback"] and done["status"] == 0
+                    and done.get("destination") == data["cp"]
+                    and done.get("result_sha256") == execution["result_sha256"]):
+                return int(data["cp"], 16)
+    raise ValueError("Missing matching result in CP memory at the successful callback")
+
+
+def require_scene(trace, execution):
+    """Require the next command, its graph 4 execution and the CP readback."""
+    frame = trace["adam_frame"]["sha256"]
+    digest = execution["result_sha256"]
+    command = [0, 0x10496000, 0x4d0, 0]
+    samples = trace["cp"]["samples"]
+    if (trace["commands"][3:4] != [command] or samples["adam_spi_cmd"][1:2] != [command] or
+            samples["adam_spi_result"][1:2] != [0] or trace["cp"]["hits"]["adam_gpio_irq"] < 5 or
+            execution["graph"] != 4 or execution["graph_sha256"] != SLOTS[4]["sha256"] or
+            not execution["inference"] or execution["frame_sha256"] != frame or
+            not any(w["address"] == "0x10496000" and w["bytes"] == 0x4d0 and
+                    w["sha256"] == execution["list_sha256"] for w in trace["adam_writes"][8:]) or
+            execution["ack"] != [*command[:3], 1] or execution["gpio_levels"] != [1] or
+            trace["scene"] != [f"matched frame={frame} result={digest}", "ack=1",
+                               f"read bytes=64 sha256={digest}"]):
+        raise ValueError("Missing matched scene execution and result read")
+    require_destination(trace, execution, 0, "0x104dfcd0", 64)
 
 
 def require_af_keys(trace):
@@ -1244,6 +1328,10 @@ if __name__ == "__main__":
                       help="Require a matching SCU mode, native fixed notification and capture continuation")
     read.add_argument("--require-camcore", action="store_true",
                       help="Require repeated native L0 delivery without layer errors or a CP stop")
+    read.add_argument("--require-scene", type=Path, metavar="JSON",
+                      help="Check graph 4 against a native_scene execution after --require-sema")
+    read.add_argument("--require-sema", type=Path, metavar="JSON",
+                      help="Check the paired mask transfer against a native_sema execution report")
     read.add_argument("--require-adam-command", action="store_true",
                       help="Require the segmentation list, SSI transfer and launch strobe")
     read.add_argument("--require-adam-frame", action="store_true",
@@ -1275,7 +1363,13 @@ if __name__ == "__main__":
             require_power_down(trace)
         elif options.require_load:
             require_load(trace)
-        if options.require_adam_command:
+        if options.require_scene and not options.require_sema:
+            parser.error("--require-scene requires --require-sema")
+        if options.require_sema:
+            require_sema(trace, json.loads(options.require_sema.read_text()))
+            if options.require_scene:
+                require_scene(trace, json.loads(options.require_scene.read_text()))
+        elif options.require_adam_command:
             require_adam_command(trace)
         elif options.require_adam_frame:
             require_adam_frame(trace)

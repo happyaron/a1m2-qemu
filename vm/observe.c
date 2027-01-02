@@ -84,6 +84,19 @@ static void on_hit(unsigned cpu, void *data)
             memcpy(&value, buf->data + 4*i, 4);
             fprintf(logfile, " 0x%x", value);
         }
+        /* Hash the result in CP memory at its callback. This also covers
+         * the segmentation read, queued as type 13 and returned in state 0x24. */
+        if (!ap && (p->address == 0x153e30 || p->address == 0x153e8c) && p->words == 10) {
+            uint32_t job[10];
+            memcpy(job, buf->data, sizeof(job));
+            if (job[3] == 1 && ((job[8] == 0x10518840 && job[9] == 0x900) ||
+                                (job[8] == 0x104dfcd0 && job[9] == 64)) &&
+                qemu_plugin_read_memory_vaddr(job[7], buf, job[9])) {
+                g_autofree char *sha = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+                                                                  buf->data, job[9]);
+                fprintf(logfile, " 0x%s", sha);
+            }
+        }
     }
     fputc('\n', logfile);
     fflush(logfile);
