@@ -1,0 +1,66 @@
+--- a/hw/arm/sony-a6700-cp.c
++++ b/hw/arm/sony-a6700-cp.c
+@@ -637,6 +637,7 @@
+     bool ospi_model;
+     bool gap_hs_latch;       /* E9599 cp-hs-latch */
+     bool gap_prc_ports;      /* E9599 cp-prc-ports */
++    bool dfs_clock;
+     bool gap_scu_cmd;        /* E9599 cp-scu-cmd */
+     bool gap_adc_irq;        /* E9599 cp-adc-irq */
+     bool cp_sio_window;      /* E9848 cp-sio-window: SIO register window (C13), plain storage; block completion: cp-sio-xfer */
+@@ -4467,7 +4468,8 @@
+  *    16-byte SET/CLR rule mis-aliases. +0xF48 is a write-1-to-clear status
+  *    [A]: after the write of 0x101 it reads 0, the "go" write (+0xF50 bit 0)
+  *    completes at once and sets bit 0 (bit 8 stays clear), which is the exit
+- *    value (v & 0x101) == 1 of the poll at 0xBEF680. Other words are plain.
++ *    value (v & 0x101) == 1 of the poll at 0xBEF680. cp-dfs-clock also latches the requested
++ *    mode on GO. It models the readback, not the CPU execution rate.
+  *  cp-adc-irq: ADC0/1 (0xF1040000/0xF1041000, INTID 452/453; halfword regs):
+  *    +0x04 bit 0 = start, [A] completes at once: it self-clears and sets the
+  *    status bit 0 of +0x0C (read-only); +0x0C bit 4 (write 1) clears the
+@@ -4475,6 +4477,7 @@
+  *    line is level = status bit 0 AND enable bit 8 of +0x0C. Result data
+  *    registers (+0x14..) stay plain storage (no value is invented).
+  */
++static bool cp_dfs_clock;
+ static bool cp_gap_hs_latch, cp_gap_prc_ports, cp_gap_scu_cmd, cp_gap_adc_irq;
+ static qemu_irq cp_gap_adc_line[2];
+ 
+@@ -4507,6 +4510,11 @@
+         } else {
+             s->r[word >> 2] = v;
+             if (abs == 0xF1388F50 && (v & 1)) {
++                if (cp_dfs_clock) {
++                    /* F54[8] selects synchronous completion. F58[8] is
++                     * busy, already clear at this instantaneous completion. */
++                    s->r[0xF58 >> 2] = s->r[0xF54 >> 2] & 0xff;
++                }
+                 s->r[(0xF48) >> 2] |= 1;
+             }
+         }
+@@ -8938,6 +8946,7 @@
+     /* E9599 opt-ins (default off); see the comment above cp_gap_write() */
+     cp_gap_hs_latch = s->gap_hs_latch;
+     cp_gap_scu_cmd = s->gap_scu_cmd;
++    cp_dfs_clock = s->dfs_clock;
+     cp_gap_prc_ports = s->gap_prc_ports;
+     cp_gap_adc_irq = s->gap_adc_irq && !s->cp_adc;
+     if (s->gap_prc_ports) {
+@@ -9918,6 +9927,7 @@
+ CP_GAP_PROP(gap_hs_latch, "cp-hs-latch")
+ CP_GAP_PROP(gap_prc_ports, "cp-prc-ports")
+ CP_GAP_PROP(gap_scu_cmd, "cp-scu-cmd")
++CP_GAP_PROP(dfs_clock, "cp-dfs-clock")
+ CP_GAP_PROP(gap_adc_irq, "cp-adc-irq")
+ 
+ static bool cp_get_ospi_flash(Object *obj, Error **errp)
+@@ -11066,6 +11076,9 @@
+     object_class_property_set_description(oc, "cp-prc-ports",
+         "[model] E9599: map 0xF35A1000 (PRC0 AIC port page) as plain storage; busy bit 31 of +0x204/+0x284 "
+         "clears when the stop bit 30 is written; default: on (E9605), =off for a control");
++    object_class_property_add_bool(oc, "cp-dfs-clock", cp_get_dfs_clock, cp_set_dfs_clock);
++    object_class_property_set_description(oc, "cp-dfs-clock",
++        "Latch CP SCU mode on GO with cp-scu-cmd (default off)");
+     object_class_property_add_bool(oc, "cp-scu-cmd", cp_get_gap_scu_cmd, cp_set_gap_scu_cmd);
+     object_class_property_set_description(oc, "cp-scu-cmd",
+         "[model] E9599: SCU command block 0xF1388F40..F5F: +0xF48 write-1-to-clear status, completed by the "

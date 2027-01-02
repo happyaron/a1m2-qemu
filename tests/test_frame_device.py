@@ -102,6 +102,29 @@ def configure_frame_clock(qtest):
 
 @unittest.skipUnless(QEMU.is_file(), "QEMU has not been built")
 class FrameDeviceTests(unittest.TestCase):
+    def test_scu_mode_changes_only_on_go(self):
+        status, go, request, mode = 0xf1388f48, 0xf1388f50, 0xf1388f54, 0xf1388f58
+        scratch = Path(__file__).resolve().parents[1] / ".tmp"
+        scratch.mkdir(exist_ok=True)
+        for option, expected in (("cp-scu-cmd=on", 0), ("cp-dfs-clock=on", 2)):
+            with self.subTest(option), tempfile.TemporaryDirectory(dir=scratch) as directory:
+                with QTest(directory, option) as qtest:
+                    qtest.writel(status, 0x101)
+                    qtest.writel(request, 0x102)
+                    qtest.writel(go, 0)
+                    self.assertEqual(qtest.readl(mode), 0)
+                    self.assertEqual(qtest.readl(status), 0)
+                    qtest.writel(go, 1)
+                    self.assertEqual(qtest.readl(status), 1)
+                    self.assertEqual(qtest.readl(mode), expected)
+                    qtest.writel(status, 0x101)
+                    qtest.writel(request, 0)
+                    self.assertEqual(qtest.readl(status), 0)
+                    self.assertEqual(qtest.readl(mode), expected)
+                    qtest.writel(go, 1)
+                    self.assertEqual(qtest.readl(mode), 0)
+                    self.assertEqual(qtest.readl(status), 1)
+
     def test_sensor_continues_without_raising_an_unarmed_receiver_irq(self):
         scratch = Path(__file__).resolve().parents[1] / ".tmp"
         scratch.mkdir(exist_ok=True)
