@@ -16,7 +16,7 @@
 +    bool request_ready, command_ready, reply_pending, reply_ready;
 +    bool load_consumed, done_level, edge_armed, wake_high, scene_down;
 +    enum { ADAM_LOAD, ADAM_DOWN, ADAM_WAKE } phase;
-+    enum { SEMA_FIRST, SEMA_PENDING, SEMA_ACK, SEMA_RESULT, SEMA_USED } sema_phase;
++    enum { SEMA_FIRST, SEMA_PENDING, SEMA_ACK, SEMA_RESULT, SEMA_FINISHED, SEMA_USED } sema_phase;
 +    size_t sema_record, step;
 +    uint32_t read_base, read_count;
 +    unsigned command_received;
@@ -67,13 +67,13 @@
 +{
 +    const CpAdamFixture *f = cp_adam_fixture;
 +
-+    /* The CP places Adam back in standby after consuming the scene result.
-+     * Only reuse the native PowerDown exchange at this boundary. */
-+    bool after_scene = cp_adam.phase == ADAM_WAKE &&
-+                       (cp_adam.step == JOB_SCENE || cp_adam.step == JOB_EMPTY) &&
-+                       cp_adam.sema_phase == SEMA_USED;
++    /* Scene analysis can be skipped after an XED result. The CP can
++     * immediately request standby after an empty, XED or scene list. */
++    bool standby = cp_adam.phase == ADAM_WAKE && ldl_le_p(cp_adam_fe) == 1 &&
++                   (cp_adam.sema_phase == SEMA_FINISHED ||
++                    (cp_adam.step == JOB_SCENE && cp_adam.sema_phase == SEMA_FIRST));
 +
-+    if (level && cp_adam.command_ready && cp_adam.phase == ADAM_WAKE && !after_scene) {
++    if (level && cp_adam.command_ready && cp_adam.phase == ADAM_WAKE && !standby) {
 +        cp_adam.command_ready = false;
 +        if (cp_adam_sema_launch()) {
 +            cp_adam.reply_pending = true;
@@ -89,14 +89,14 @@
 +    }
 +    cp_adam.command_ready = false;
 +    if (cp_adam.load_consumed) {
-+        if ((cp_adam.phase != ADAM_LOAD && !after_scene) ||
++        if ((cp_adam.phase != ADAM_LOAD && !standby) ||
 +            cp_adam.read_base ||
 +            ldl_le_p(cp_adam_fe) != 1 || memcmp(cp_adam_fe, f->power_command, 16) ||
 +            !cp_adam_matches(cp_adam_fe + 0xa300, 0x400, f->param_sha)) {
 +            fprintf(stderr, "adam-stub: completion mismatch, withheld\n");
 +            return;
 +        }
-+        cp_adam.scene_down = after_scene;
++        cp_adam.scene_down = standby;
 +        cp_adam.phase = ADAM_DOWN;
 +        fprintf(stderr, "adam-stub: completion power-down matched\n");
 +    } else {

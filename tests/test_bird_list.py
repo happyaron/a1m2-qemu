@@ -10,7 +10,7 @@ class BirdTests(unittest.TestCase):
         self.data = bytearray(0x180)
         self.params = bytearray(0x2640)
         pack_into("<I", self.data, 0, 7)
-        for i, (engine, offset) in enumerate(bird_list.LAYOUT):
+        for i, (engine, offset) in enumerate(bird_list.layout(3)):
             pack_into("<HHI", self.data, 4 + i * 8, engine, 2, bird_list.PARAMS + offset)
         for i in range(3):
             pack_into("<3I", self.params, 0xa8 * i + 0x5c, 0x01680280, 640, 0x13258000)
@@ -48,3 +48,24 @@ class BirdTests(unittest.TestCase):
         rec = observe.decode("xed_publish", [0, 0, 3], unpack("<50I", row))
         self.assertEqual(rec["first"]["left"], dict(score=0.875, x=44.0, y=53.0, visibility=1))
         self.assertIsNone(observe.decode("xed_publish", [0, 0, 0], [])["first"])
+
+    def test_twelve_plane_schedule(self):
+        pack_into("<I", self.data, 0, 9)
+        for i, (engine, offset) in enumerate(bird_list.layout(4)):
+            pack_into("<HHI", self.data, 4 + i * 8, engine, 2, bird_list.PARAMS + offset)
+        pack_into("<3I", self.params, 3 * 0xa8 + 0x5c, 0x01680280, 640, 0x13258000)
+        pack_into("<7I", self.params, 0x540 + 3 * 0x414, 7, 0, 0, 1, 4, 0xff24000, 0xc000)
+        self.assertEqual(bird_list.decode(self.data, self.params)["graph_ids"], [7] * 4)
+
+    def test_published_eye_needs_matching_valid_record(self):
+        point = dict(score=1.0, x=320, y=180, visibility=255)
+        record = dict(valid=True, target=2, left=point, right=point)
+        samples = dict(xed_output=[record], xed_publish=[dict(count=3, first=record)],
+                       bird_invalid=[0], xed_peak_bits=[[1, 0, 1]],
+                       bird_left_min=[180], bird_right_min=[180], xed_threshold=[0.89])
+        trace = {"cp": {"samples": samples}}
+        self.assertEqual(bird_list.require_eye(trace), dict(eye="left", **point))
+        for key, value in (("bird_invalid", [1]), ("bird_left_min", [256]), ("xed_publish", []),
+                           ("xed_peak_bits", [[0, 0, 1]])):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                bird_list.require_eye({"cp": {"samples": {**samples, key: value}}})

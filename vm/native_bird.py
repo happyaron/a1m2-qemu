@@ -1,4 +1,4 @@
-"""Replay the captured three-crop Bird XED list with the stock Adam workers."""
+"""Replay captured Bird XED lists with the stock Adam workers."""
 from hashlib import sha256
 from struct import unpack_from
 from types import SimpleNamespace
@@ -16,18 +16,19 @@ else:
 LIST = 0x10752600
 PARAMETERS = 0x10752900
 RESULT = 0x0fff0000
-RESULT_BYTES = 0x520
 LIST_BYTES = 0x180
 PARAMETER_BYTES = 0x2640
 SIDE = 128
-CROP_OFFSETS = (0, 0xa8, 0x150)
-GRAPH_OFFSETS = (0x540, 0x954, 0xd68)
+MAX_REGIONS = 8
 JNP_OFFSET = 0x25e0
-SCHEDULE = tuple([(0, 2, PARAMETERS + offset) for offset in CROP_OFFSETS] +
-                 [(1, 2, PARAMETERS + offset) for offset in GRAPH_OFFSETS] +
-                 [(2, 2, PARAMETERS + JNP_OFFSET)])
 RESIZE = native_sema.RESIZE
 CONVERT = native_sema.CONVERT
+
+
+def result_size(regions):
+    if not 1 <= regions <= MAX_REGIONS:
+        raise ValueError("Expected one to eight Bird regions")
+    return 0xa0 + regions * 0x180
 
 
 def _pair(word):
@@ -38,16 +39,19 @@ def _crop(frame, box, w, h):
     """Approximate the captured transform as a clipped, area-averaged UYVY crop."""
     x0, y0, x1, y1 = box
     input_w, input_h = x1 - x0, y1 - y0
-    if not (0 <= x0 < x1 <= 640 and 0 <= y0 < y1 <= 360 and not ((x0 | x1 | w) & 1)):
-        raise ValueError("Expected an even-aligned crop within the captured UYVY image")
+    if not (0 <= x0 < 640 and 0 <= y0 < 360 and input_w > 0 and input_h > 0 and
+            not ((x0 | x1 | w) & 1)):
+        raise ValueError("Expected an even-aligned packed UYVY crop")
     vertical = tuple(native_scene.box_weights(input_h, h))
     packed = bytearray(2 * w * h)
 
     def plane(source, target, step, offset):
         horizontal = tuple(native_scene.box_weights(source, target))
         weight = source * input_h
+        fill = 0 if step == 2 else 128
         return bytes(
-            (sum(frame[(y0 + y) * 1280 + x0 * 2 + x * step + offset] * wy * wx
+            (sum((frame[(y0 + y) * 1280 + x0 * 2 + x * step + offset]
+                  if y0 + y < 360 and x0 * 2 + x * step + offset < 1280 else fill) * wy * wx
                  for y, wy in row for x, wx in col) + weight // 2) // weight
             for row in vertical for col in horizontal
         )
@@ -60,19 +64,28 @@ def _crop(frame, box, w, h):
 
 class BirdMachine(native_sema.SegmentationMachine):
     list_base = LIST
-    operations = 6
 
     def __init__(self, data, parameters, frame):
-        if (len(data) != LIST_BYTES or len(parameters) != PARAMETER_BYTES or
-                unpack_from("<I", data) != (len(SCHEDULE),) or
-                tuple(unpack_from("<HHI", data, 4 + 8 * i) for i in range(len(SCHEDULE))) != SCHEDULE):
+        if len(data) != LIST_BYTES or len(parameters) != PARAMETER_BYTES:
             raise ValueError("Expected the complete captured Bird command and parameter block")
+        count, = unpack_from("<I", data)
+        self.regions = (count - 1) // 2
+        self.result_size = result_size(self.regions)
+        self.operations = 2 * self.regions
+        self.crop_offsets = tuple(i * 0xa8 for i in range(self.regions))
+        graph_offsets = tuple(0x540 + i * 0x414 for i in range(self.regions))
+        schedule = (tuple((0, 2, PARAMETERS + offset) for offset in self.crop_offsets) +
+                    tuple((1, 2, PARAMETERS + offset) for offset in graph_offsets) +
+                    ((2, 2, PARAMETERS + JNP_OFFSET),))
+        if count != len(schedule) or tuple(
+                unpack_from("<HHI", data, 4 + 8 * i) for i in range(count)) != schedule:
+            raise ValueError("Unexpected captured Bird XED schedule")
         if len(frame) != sema_frame.LEVEL0_BYTES:
             raise ValueError("Expected one captured 640x360 UYVY frame")
-        sources = {unpack_from("<I", parameters, offset + 0x64)[0] for offset in CROP_OFFSETS}
+        sources = {unpack_from("<I", parameters, offset + 0x64)[0] for offset in self.crop_offsets}
         if len(sources) != 1 or not sources <= {0x13000000, 0x13258000}:
-            raise ValueError("Expected all three Bird crops to use the captured frame bank")
-        self.job = SimpleNamespace(graphs=[parameters[offset:offset + 0x414] for offset in GRAPH_OFFSETS])
+            raise ValueError("Expected all Bird crops to use the captured frame bank")
+        self.job = SimpleNamespace(graphs=[parameters[offset:offset + 0x414] for offset in graph_offsets])
         self.peaks = native_jnp.maximum
         self.jnp = None
         self.frame = frame
@@ -113,7 +126,7 @@ class BirdMachine(native_sema.SegmentationMachine):
     def transfer(self):
         stage = self.stages[-1]
         index = (len(self.stages) - 1) // 2
-        offset = CROP_OFFSETS[index]
+        offset = self.crop_offsets[index]
         dims, = unpack_from("<I", self.parameters, offset + 0x70)
         w, h = _pair(dims)
         rgb = unpack_from("<3I", self.parameters, offset + 0x84)
@@ -123,26 +136,43 @@ class BirdMachine(native_sema.SegmentationMachine):
             stage["crop"] = [x0, y0, x1, y1]
             stage["size"] = [w, h]
             stage["transform_words"] = [f"{value:08x}" for value in self.words(RESIZE + 0x1c0, 9)]
-            if (self.word(RESIZE + 0x100), self.word(RESIZE + 0x110),
-                    self.word(RESIZE + 0x9c), self.word(RESIZE + 0xb0)) != (
-                        self.source, 0x0ff80000, (h - 1) << 16 | (w - 1), 2 * SIDE):
+            destination = self.word(RESIZE + 0x110)
+            pitch = self.word(RESIZE + 0xb0)
+            if (self.word(RESIZE + 0x100), self.word(RESIZE + 0x9c)) != (
+                    self.source, (h - 1) << 16 | (w - 1)) or pitch < 2 * w:
                 raise ValueError("Unexpected Bird resize source, destination or geometry")
-            self.cpu.mem_write(0x0ff80000, _crop(self.frame, (x0, y0, x1, y1), w, h))
+            packed = _crop(self.frame, (x0, y0, x1, y1), w, h)
+            for row in range(h):
+                start = row * w * 2
+                self.cpu.mem_write(destination + row * pitch, packed[start:start + 2 * w])
             return
         destinations = tuple(self.word(CONVERT + field) for field in (0x60, 0x68, 0x70))
-        if (self.word(CONVERT + 0x78), self.word(CONVERT + 0x7c),
-                self.word(CONVERT + 0x48), self.word(CONVERT + 0x44), destinations) != (
-                    dims, 2, 0x0ff80000, SIDE, rgb):
+        pitch = self.word(CONVERT + 0x44)
+        source, source_pitch = self.word(CONVERT + 0x48), self.word(CONVERT + 0x40)
+        if ((self.word(CONVERT + 0x78), self.word(CONVERT + 0x7c)) != (dims, 2) or
+                source_pitch < 2 * w or pitch != SIDE):
+            raise ValueError("Unexpected Bird converter geometry")
+        delta = destinations[0] - rgb[0]
+        dst_y, dst_x = divmod(delta, pitch)
+        # The signed descriptor offset differs from the actual placement in the
+        # captures. Use the programmed converter destination to place pixels.
+        pad_x, pad_y = unpack_from("<hh", self.parameters, offset + 0x94)
+        stage.update(destination_offset=[dst_x, dst_y], descriptor_offset=[pad_x, pad_y],
+                     source_pitch=source_pitch, destination_pitch=pitch)
+        if (not (0 <= dst_y and dst_y + h <= SIDE) or
+                dst_x + w > SIDE or destinations != tuple(base + delta for base in rgb)):
             raise ValueError("Unexpected Bird converter bindings")
         plane_bytes = w * h
-        packed = bytes(self.cpu.mem_read(0x0ff80000, 2 * plane_bytes))
+        packed = b"".join(self.cpu.mem_read(source + row * source_pitch, 2 * w) for row in range(h))
         planar = native_sema.pixels.planar_rgb(packed, plane_bytes)
         for i, destination in enumerate(destinations):
-            self.cpu.mem_write(destination, planar[i * plane_bytes:(i + 1) * plane_bytes])
+            for row in range(h):
+                start = i * plane_bytes + row * w
+                self.cpu.mem_write(destination + row * pitch, planar[start:start + w])
 
 
 def replay(list_data, parameters, *, graph, frame, execute):
-    """Return the 0x520-byte Adam Bird result and a report for its three slot 7 runs."""
+    """Return the native Bird result and a report for each requested slot 7 run."""
     if sha256(graph).hexdigest() != bird_host.SLOTS[7]["sha256"]:
         raise ValueError("Expected the unchanged captured slot 7 graph span")
     machine = BirdMachine(list_data, parameters, frame)
@@ -165,16 +195,16 @@ def replay(list_data, parameters, *, graph, frame, execute):
     network.load(graph)
     command = [0, LIST, LIST_BYTES, 0]
     ack = machine.submit(command)
-    if len(inputs) != len(GRAPH_OFFSETS) or machine.interrupts[native_jnp.JNP_IRQ] != 1:
-        raise RuntimeError("The native Bird list did not finish its three crops and JNP packing")
-    result = bytes(machine.cpu.mem_read(RESULT, RESULT_BYTES))
+    if len(inputs) != machine.regions or machine.interrupts[native_jnp.JNP_IRQ] != 1:
+        raise RuntimeError("The native Bird list did not finish its crops and JNP packing")
+    result = bytes(machine.cpu.mem_read(RESULT, machine.result_size))
     return result, dict(
         command=command, ack=ack, gpio_levels=machine.edges,
         frame_sha256=sha256(frame).hexdigest(), list_sha256=sha256(list_data).hexdigest(),
         parameters_sha256=sha256(parameters).hexdigest(), graph_sha256=sha256(graph).hexdigest(),
         result_sha256=sha256(result).hexdigest(), stages=machine.stages,
-        jnp=machine.jnp, inputs=inputs, padding_fills=machine.fills,
-        output=dict(address=hex(RESULT), bytes=RESULT_BYTES),
-        preprocessing="Clipped axis-aligned UYVY area resampling and Q11 matrix approximation",
+        jnp=machine.jnp, inputs=inputs, regions=machine.regions, padding_fills=machine.fills,
+        output=dict(address=hex(RESULT), bytes=machine.result_size),
+        preprocessing="Axis-aligned UYVY area sampling with black edge padding and Q11 conversion",
         peak_model="One strongest cell per plane at or above threshold",
     )

@@ -122,7 +122,9 @@ CP = {
     "xed_threshold": (0x89d564,), "xed_gate": (0x89d5c0, 5, 0),
     "xed_publish": (0x89d8e6, 1, 50), "xhd_count": (0x2f823e,),
     "keypoint_pattern": (0x30ea54,),
-    "xed_invalidate": (0x89d642,),
+    "xed_invalidate": (0x89d642,), "xed_peak_bits": (0x89d63a, 1, 1),
+    "bird_left_min": (0x30d4fa,), "bird_right_min": (0x30d506,),
+    "bird_peak_type": (0x30d518,), "bird_invalid": (0x30d568,),
     "keypoint_admit": (0x2fa766,), "keypoint_submit": (0x15d632, 0, 3),
     "xhd_binding": (0x2f7550, 2, 1), "xed_binding": (0x2f6206, 2, 1),
     "xhd_consume": (0x2f77f4,), "xhd_request": (0x2cabc4,),
@@ -357,6 +359,10 @@ def decode(event, registers, words):
         return {"count": words[0], "regions": hex(words[1])}
     if event == "keypoint_route":
         return {"region": hex(registers[2]), "driver": registers[3]}
+    if event == "xed_peak_bits" and words:
+        return list(pack("<I", words[0])[:3])
+    if event in ("bird_left_min", "bird_right_min", "bird_peak_type", "bird_invalid"):
+        return registers[0]
     if event == "xed_threshold":
         return unpack_from("<f", pack("<I", registers[0]))[0]
     if event == "xed_gate" and words:
@@ -1384,6 +1390,8 @@ if __name__ == "__main__":
                       help="Require repeated native L0 delivery without layer errors or a CP stop")
     read.add_argument("--require-bird-command", action="store_true",
                       help="Verify the Bird setting, frame, three slot 7 calls and peak command")
+    read.add_argument("--require-bird-eye", action="store_true",
+                      help="Require a valid Bird eye in the first CP publication after --require-xed")
     read.add_argument("--require-xed", type=Path, metavar="JSON",
                       help="Verify the first Bird readback and successful CP result callback")
     read.add_argument("--require-detector-command", action="store_true",
@@ -1423,6 +1431,8 @@ if __name__ == "__main__":
             require_power_down(trace)
         elif options.require_load:
             require_load(trace)
+        if options.require_bird_eye and not options.require_xed:
+            parser.error("--require-bird-eye requires --require-xed")
         if (options.require_bird_command or options.require_xed) and not options.require_scene:
             parser.error("Bird verification requires --require-scene")
         if options.require_detector_command and not options.require_scene:
@@ -1440,6 +1450,8 @@ if __name__ == "__main__":
                 bird_list.require_delivery(trace, execution)
                 trace["bird"]["cp_result"] = hex(require_destination(
                     trace, execution, 12, "0xfff0000", 0x520))
+                if options.require_bird_eye:
+                    trace["bird"]["published"] = bird_list.require_eye(trace)
             if options.require_detector_command:
                 trace["detector"] = detector_list.verify_capture(
                     trace, (options.trace / "detector-list.bin").read_bytes())

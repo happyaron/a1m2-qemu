@@ -19,12 +19,14 @@ else:
 
 
 def run_list(data, params, frame, graph, execute, stem):
-    source = bird_list.decode(data, params)["source"]
+    info = bird_list.decode(data, params)
+    source = info["source"]
+    magic = f'BIRDXED{len(info["graph_ids"])}'.encode("ascii")
     result, report = native_bird.replay(data, params, graph=graph, frame=frame, execute=execute)
     packet = sha256(data + params).digest()
     report.update(source=source, packet_sha256=packet.hex())
     stem.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n")
-    native_sema.write_reply(stem.with_suffix(".reply"), b"BIRDXED1", packet, sha256(graph).digest(),
+    native_sema.write_reply(stem.with_suffix(".reply"), magic, packet, sha256(graph).digest(),
                             report["command"], report["ack"], sha256(frame).digest(), result)
     return report
 

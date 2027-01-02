@@ -12,23 +12,31 @@ else:
 LIST = 0x10752600
 PARAMS = 0x10752900
 COMMAND = [0, LIST, 0x180, 0]
-LAYOUT = [(0, i * 0xa8) for i in range(3)] + [(1, 0x540 + i * 0x414) for i in range(3)] + [(2, 0x25e0)]
+
+
+def layout(count):
+    return ([(0, i * 0xa8) for i in range(count)] +
+            [(1, 0x540 + i * 0x414) for i in range(count)] + [(2, 0x25e0)])
 
 
 def decode(data, params):
-    entries = b"".join(pack("<HHI", engine, 2, PARAMS + offset) for engine, offset in LAYOUT)
+    count = (int.from_bytes(data[:4], "little") - 1) // 2
+    if not 1 <= count <= 8:
+        raise ValueError("Unexpected XED region count")
+    ops = layout(count)
+    entries = b"".join(pack("<HHI", engine, 2, PARAMS + offset) for engine, offset in ops)
     if (len(data) != COMMAND[2] or len(params) != 0x2640 or
-            not data.startswith(pack("<I", len(LAYOUT)) + entries)):
+            not data.startswith(pack("<I", len(ops)) + entries)):
         raise ValueError("Unexpected XED request layout")
     source = unpack_from("<I", params, 0x64)[0]
-    for i in range(3):
+    for i in range(count):
         graph = 0x540 + i * 0x414
         if (hex(source) not in detector_list.FRAME_BANKS or
                 unpack_from("<3I", params, 0xa8 * i + 0x5c) != (0x01680280, 640, source) or
                 unpack_from("<7I", params, graph) != (7, 0, 0, 1, 4, 0x0ff00000 + i * 0xc000, 0xc000)):
             raise ValueError("Unexpected XED source or graph binding")
     return dict(source=hex(source), list_sha256=sha256(data).hexdigest(),
-                parameters_sha256=sha256(params).hexdigest(), graph_ids=[7] * 3)
+                parameters_sha256=sha256(params).hexdigest(), graph_ids=[7] * count)
 
 
 def verify_capture(trace, directory):
@@ -81,3 +89,23 @@ def require_delivery(trace, execution):
             trace["xed"][:3] != [f"matched frame={frame} result={result}", "ack=1",
                                  f"read bytes=1312 sha256={result}"]):
         raise ValueError("Missing matching three-region XED inference and readback")
+
+
+def require_eye(trace):
+    """Require a CP-validated in-frame Bird eye in the first published record."""
+    samples = trace["cp"]["samples"]
+    published = samples.get("xed_publish", [])
+    output = samples.get("xed_output", [])
+    if (not published or not output or published[0]["count"] != 3 or
+            published[0]["first"] != output[0] or not output[0]["valid"] or output[0]["target"] != 2 or
+            samples.get("bird_invalid", [])[:1] != [0]):
+        raise ValueError("Missing a valid Bird record in the first CP publication")
+    record = output[0]
+    flags = samples["xed_peak_bits"][0]
+    for i, name in enumerate(("left", "right")):
+        point = record[name]
+        if (flags[i] and point["visibility"] >= samples[f"bird_{name}_min"][0] and
+                point["score"] >= samples["xed_threshold"][0] and
+                0 <= point["x"] < 640 and 0 <= point["y"] < 360):
+            return dict(eye=name, **point)
+    raise ValueError("No in-frame Bird eye passed the observed CP thresholds")

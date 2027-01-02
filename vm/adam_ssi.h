@@ -9,7 +9,7 @@ static struct {
     uint8_t header[16], payload[16];
     unsigned count;
     enum { SSI_IDLE, SSI_HEADER, SSI_PAYLOAD, SSI_STATUS } phase;
-    uint8_t staging[0x520];
+    uint8_t staging[0xca0];
     uint32_t rx_bytes;
     bool rx_armed;
     bool high, staged, receipt_ready;
@@ -188,11 +188,12 @@ static void adam_ssi_dma(uint32_t *regs, hwaddr off, uint32_t value)
     }
     if (adam_ssi.rx_bytes) {
         /* Both CP scene buffers can receive scores on alternating frames.
-         * The first XED result follows its 0x2640-byte parameter block. */
+         * Each XED result follows its 0x2640-byte parameter block. */
         uint32_t destination = ch[1];
         bool valid = (bytes == 16 && destination == 0x0131bdc0) ||
                      (bytes == 64 && (destination == 0x0139a780 || destination == 0x0139a7c0)) ||
-                     (bytes == 0x520 && destination == 0x34d89420);
+                     (bytes >= 0x220 && bytes <= 0xca0 && (bytes - 0xa0) % 0x180 == 0 &&
+                      (destination == 0x34d86140 || destination == 0x34d89420));
 
         if (!bank && ch[0] == 0xf101c060 && ch[1] == 0xf6001800 &&
             !adam_ssi.count && (adam_ssi.regs[0x4c / 4] & 1)) {

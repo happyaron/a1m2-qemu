@@ -6,15 +6,20 @@ typedef struct CpAdamJob {
     uint32_t list, bytes, command_size, source_offset, result, result_size;
 } CpAdamJob;
 
-enum { JOB_SEMA, JOB_SCENE, JOB_XED, JOB_EMPTY };
+enum { JOB_SEMA, JOB_SCENE, JOB_XED, JOB_EMPTY = JOB_XED + 8 };
+/* The CP read length includes 0xa0 bytes of header and 0x180 per crop. */
+#define XED_JOB(n) { "BIRDXED" #n, "xed", \
+    "42f735d7b31471fe811e6cfbf2e49104be59d1e0a3f17879175cab4dfd619ea4", \
+    9179216, 1808960, 0x10752600, 0x180, 0x180, 0x64, 0x0fff0000, 0xa0 + 0x180 * (n) }
 static const CpAdamJob cp_adam_jobs[] = {
     [JOB_SEMA] = { "SEMA0001", "sema", "b83620bfbf0e695768043cc59be3aa4fcee034445e45e8925b681a1ae12fa1f6",
       4058320, 2546112, CP_ADAM_SEMA_LIST, CP_ADAM_SEMA_LIST_SIZE, 0x550, 0xa4, 0x10518840, 0x900 },
     [JOB_SCENE] = { "SCENE001", "scene", "b9eb3cde08eeaa6319dbcdc1926639deab4994e5ef33e8a1ce9d5a0402aa396c",
       1786160, 2272128, CP_ADAM_SCENE_LIST, CP_ADAM_SCENE_LIST_SIZE, 0x4d0, 0x78, 0x104dfcd0, 64 },
-    [JOB_XED] = { "BIRDXED1", "xed", "42f735d7b31471fe811e6cfbf2e49104be59d1e0a3f17879175cab4dfd619ea4",
-      9179216, 1808960, 0x10752600, 0x180, 0x180, 0x64, 0x0fff0000, 0x520 },
+    XED_JOB(1), XED_JOB(2), XED_JOB(3), XED_JOB(4),
+    XED_JOB(5), XED_JOB(6), XED_JOB(7), XED_JOB(8),
 };
+#undef XED_JOB
 
 typedef struct CpAdamReplay {
     uint8_t magic[8], list_sha[32], graph_sha[32], command[16], ack[16];
@@ -94,7 +99,7 @@ static bool cp_adam_run_xed(const uint8_t *list, const uint8_t *params, const ui
         g_error_free(error);
         return false;
     }
-    if (len != sizeof(CpAdamReplay) + cp_adam_jobs[JOB_XED].result_size) {
+    if (len != sizeof(CpAdamReplay) + cp_adam_jobs[cp_adam.step].result_size) {
         return false;
     }
     g_ptr_array_add(cp_adam_replays, g_steal_pointer(&data));
@@ -160,12 +165,18 @@ static bool cp_adam_sema_launch(void)
      * The CP may queue the next scene upload before reading this result. */
     if (cp_adam.step == JOB_SEMA && cp_adam.scene_down &&
         cp_adam_io.eye_list && address == cp_adam_io.eye_list) {
-        cp_adam.step = JOB_XED;
+        const uint8_t *header = cp_adam_io_at(address, 4);
+        uint32_t entries = ldl_le_p(header);
+
+        if (entries < 3 || entries > 17 || !(entries & 1)) {
+            return false;
+        }
+        cp_adam.step = JOB_XED + (entries - 3) / 2;
     }
     job = &cp_adam_jobs[cp_adam.step];
     list = cp_adam_io_at(address, job->bytes);
     params = list;
-    if (cp_adam.step == JOB_XED) {
+    if (cp_adam.step >= JOB_XED) {
         params = cp_adam_io_at(cp_adam_io.eye_params, 0x2640);
         if (!params || ldl_le_p(list + 8) != cp_adam_io.eye_params) {
             return false;
@@ -190,7 +201,7 @@ static bool cp_adam_sema_launch(void)
         return false;
     }
     cp_adam_sha256(frame, CP_ADAM_SEMA_FRAME_SIZE, frame_sha);
-    if (cp_adam.step == JOB_XED) {
+    if (cp_adam.step >= JOB_XED) {
         /* Bind both discontiguous writes, including padding and crop coordinates. */
         g_autoptr(GChecksum) sum = g_checksum_new(G_CHECKSUM_SHA256);
         gsize n = sizeof(list_sha);
@@ -204,7 +215,7 @@ static bool cp_adam_sema_launch(void)
     if (cp_adam_match_job(job, frame, frame_sha, list_sha, graph_sha, 0)) {
         return true;
     }
-    if (cp_adam.step == JOB_XED && g_getenv("ILCE_VM_XED_WORKER")) {
+    if (cp_adam.step >= JOB_XED && g_getenv("ILCE_VM_XED_WORKER")) {
         size_t next = cp_adam_replays->len;
 
         /* Recheck every field against the actual launch, as for a saved reply. */
@@ -251,7 +262,7 @@ static void cp_adam_job_read(void)
 {
     if (cp_adam.sema_phase == SEMA_ACK) {
         cp_adam.reply_ready = false;
-        cp_adam.sema_phase = cp_adam.step == JOB_EMPTY ? SEMA_USED : SEMA_RESULT;
+        cp_adam.sema_phase = cp_adam.step == JOB_EMPTY ? SEMA_FINISHED : SEMA_RESULT;
         return;
     }
     const CpAdamJob *job = &cp_adam_jobs[cp_adam.step];
@@ -259,6 +270,6 @@ static void cp_adam_job_read(void)
                                                       cp_adam_current()->result, job->result_size);
 
     fprintf(stderr, "adam-%s: read bytes=%u sha256=%s\n", job->name, job->result_size, sha);
-    cp_adam.sema_phase = cp_adam.step == JOB_SCENE ? SEMA_USED : SEMA_FIRST;
+    cp_adam.sema_phase = cp_adam.step == JOB_SCENE ? SEMA_FINISHED : SEMA_FIRST;
     cp_adam.step = JOB_SCENE;
 }
