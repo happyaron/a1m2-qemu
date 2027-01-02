@@ -58,6 +58,7 @@ class DetectorListTests(unittest.TestCase):
         header = "header 00000501 0fe00000 00000010 00000000 bytes=16"
         self.trace = {
             "cp": dict(samples=self.samples, hits={"adam_strobe": 6}),
+            "prc_planes": [dict(base="0x3400ae00", host_us=2, bytes=460800, sha256="2" * 64)],
             "adam_writes": [dict(address="0x13258000", host_us=2, bytes=460800, sha256="1" * 64),
                             dict(address=hex(self.source), host_us=6, bytes=460800, sha256="2" * 64),
                             dict(address=hex(base), host_us=7, bytes=0x2860, sha256=self.list_sha)],
@@ -100,6 +101,12 @@ class DetectorListTests(unittest.TestCase):
                 self.samples["adam_job_done"] = done[:index] + done[index + 1:]
                 with self.assertRaises(ValueError):
                     verify_capture(self.trace, self.data)
+
+    def test_prc_rotation_during_the_transfer_is_rejected(self):
+        planes = self.trace["prc_planes"]
+        planes.append(dict(planes[0], host_us=4, sha256="3" * 64))
+        with self.assertRaisesRegex(ValueError, "PRC plane"):
+            verify_capture(self.trace, self.data)
 
     def test_second_wake_requires_both_cp_and_device(self):
         self.samples["wake_dispatch"][1] = 0

@@ -13,12 +13,13 @@ import tempfile
 import time
 
 if __package__:
-    from . import adam_list
+    from . import adam_list, detector_list
     from .adam_params import TRANSFER_SHA256
     from .idt import DIGEST as IDT_DIGEST
     from .prepare import ROOT, EMU, DEV, SLOTS
 else:
     import adam_list
+    import detector_list
     from adam_params import TRANSFER_SHA256
     from idt import DIGEST as IDT_DIGEST
     from prepare import ROOT, EMU, DEV, SLOTS
@@ -1328,6 +1329,8 @@ if __name__ == "__main__":
                       help="Require a matching SCU mode, native fixed notification and capture continuation")
     read.add_argument("--require-camcore", action="store_true",
                       help="Require repeated native L0 delivery without layer errors or a CP stop")
+    read.add_argument("--require-detector-command", action="store_true",
+                      help="Verify the second wake, frame and detector-list.bin launch after --require-scene")
     read.add_argument("--require-scene", type=Path, metavar="JSON",
                       help="Check graph 4 against a native_scene execution after --require-sema")
     read.add_argument("--require-sema", type=Path, metavar="JSON",
@@ -1363,12 +1366,17 @@ if __name__ == "__main__":
             require_power_down(trace)
         elif options.require_load:
             require_load(trace)
+        if options.require_detector_command and not options.require_scene:
+            parser.error("--require-detector-command requires --require-scene")
         if options.require_scene and not options.require_sema:
             parser.error("--require-scene requires --require-sema")
         if options.require_sema:
             require_sema(trace, json.loads(options.require_sema.read_text()))
             if options.require_scene:
                 require_scene(trace, json.loads(options.require_scene.read_text()))
+            if options.require_detector_command:
+                trace["detector"] = detector_list.verify_capture(
+                    trace, (options.trace / "detector-list.bin").read_bytes())
         elif options.require_adam_command:
             require_adam_command(trace)
         elif options.require_adam_frame:

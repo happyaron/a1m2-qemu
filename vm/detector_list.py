@@ -70,6 +70,12 @@ def verify_capture(trace, data):
             samples.get("frame_job_result", [])[1:2] != [frame_job["id"]] or
             samples.get("frame_job_callback", [])[1:2] != [0]):
         raise ValueError("Missing successful second Adam frame copy")
+    # A rotating PRC buffer can be reused between queueing and the transfer.
+    plane = next((p for p in reversed(trace["prc_planes"])
+                  if p["base"] == frame_job["copies"][0]["cp"] and p["host_us"] <= frame_write["host_us"]), None)
+    if (not plane or plane["host_us"] > frame_job["host_us"] or plane["bytes"] != FRAME_BYTES or
+            plane["sha256"] != frame_write["sha256"]):
+        raise ValueError("Second frame differs from the queued PRC plane")
 
     list_job = next((row for row in jobs if row["type"] == 8 and row["callback"] == "0x68adef"
                      and any(copy["adam"] == hex(BASE) for copy in row.get("copies", []))), None)
