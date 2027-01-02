@@ -110,6 +110,18 @@ class CameraProbeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(path[:-1] + [("dfs_state_write", 0, "0x4fc8f4"), path[-1]])
 
+    def test_device_grid_and_native_submission_are_both_required(self):
+        hits = ["dfs_continue", "fdt_update", "idt_update", "idt_params_copy",
+                "idt_dispatch", "opd_process", "opd_submit", "opd_start_core1", "opd_start_core2"]
+        trace = {"cp": {"first_hits": hits}}
+        with self.assertRaisesRegex(ValueError, "grid"):
+            observe.require_opd_job(trace)
+        trace["opd_completions"] = [{"completed": 1, "sequence": 27}]
+        observe.require_opd_job(trace)
+        hits.remove("opd_submit")
+        with self.assertRaisesRegex(ValueError, "submission"):
+            observe.require_opd_job(trace)
+
     def test_receiver_and_source_addresses_remain_distinct(self):
         self.assertEqual(observe.decode("opd_output", [9, 0, 0x100, 0], []),
                          {"channel": 0, "address": "0x100"})

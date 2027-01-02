@@ -144,6 +144,7 @@ CP = {
     "idt_dispatch": (0x533122,), "opd_process": (0x328a2c,),
     "opd_pre": (0xbc5bf2,), "opd_submit": (0x329682,),
     "opd_start_core1": (0x801a70,), "opd_start_core2": (0x801a7c,),
+    "opd_core1_result": (0x8ce55e,), "opd_core2_result": (0x8ce730,),
     "opd_grid_decode": (0x322ace,), "opd_grid_read": (0x366c5e,),
     "opd_output": (0x328c08,), "opd_staging": (0x328c5a,),
     "opd_decode": (0x322978, 2, 1), "opd_status": (0x322ab2,),
@@ -364,7 +365,8 @@ def decode(event, registers, words):
     if event == "opd_decode" and words:
         return {"address": hex(registers[2]), "status": hex(words[0])}
     if event in ("cam_step_request", "cam_step_acquire", "cam_step_primary", "cam_step_fallback",
-                 "idt_update_lock", "idt_resource", "opd_status", "opd_publish"):
+                 "idt_update_lock", "idt_resource", "opd_status", "opd_publish",
+                 "opd_core1_result", "opd_core2_result"):
         return registers[0]
     if event in ("idt_update", "opd_staging"):
         return hex(registers[0])
@@ -719,6 +721,17 @@ def require_dfs(trace):
     raise ValueError(f"Incomplete DFS transition, waiting for {stage}")
 
 
+def require_opd_job(trace):
+    """Check guest dispatch and one synthetic raw grid, independently of its consumption."""
+    steps = ["dfs_continue", "fdt_update", "idt_update", "idt_params_copy",
+             "idt_dispatch", "opd_process", "opd_submit", "opd_start_core1", "opd_start_core2"]
+    if [hit for hit in trace["cp"]["first_hits"] if hit in steps] != steps:
+        raise ValueError("Missing or out-of-order native OPD submission")
+    completed = trace.get("opd_completions", [])
+    if not completed or completed[0]["completed"] != 1 or completed[0]["sequence"] == 0:
+        raise ValueError("No first OPD grid write from a sensor frame")
+
+
 def require_mount(trace):
     """Check both sides of the empty-mount Front exchange in the running CP."""
     cp = trace["cp"]
@@ -918,6 +931,8 @@ if __name__ == "__main__":
                       help="Require IIF interrupt service and a released VD_CamOut wait")
     read.add_argument("--require-dfs", action="store_true",
                       help="Require a matching SCU mode, native fixed notification and capture continuation")
+    read.add_argument("--require-opd-job", action="store_true",
+                      help="Require native OPD dispatch and a device grid write in --run")
     read.add_argument("--require-feed", type=Path, metavar="FILE",
                       help="Require native frame progress and matching first two RGB24 feed frames")
     read.add_argument("--require-mount", action="store_true",
@@ -941,6 +956,8 @@ if __name__ == "__main__":
             require_frame_clock(trace)
         if options.require_dfs:
             require_dfs(trace)
+        if options.require_opd_job:
+            require_opd_job(trace)
         if options.require_feed:
             require_feed(trace, options.require_feed)
         if options.require_mount:
