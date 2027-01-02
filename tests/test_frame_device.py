@@ -200,6 +200,32 @@ class FrameDeviceTests(unittest.TestCase):
                 q.step(PERIOD_NS)
                 self.assertEqual(q.readl(cam0 + 0x68), 0)
 
+    def test_camcore_releases_layer2_and_auxiliary_channels_on_each_frame(self):
+        scratch = Path(__file__).resolve().parents[1] / ".tmp"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            source = Path(directory) / "frame.rgb"
+            source.write_bytes(bytes(640 * 480 * 3))
+            opts = (f"cp-frame-events=7,cp-frame-source={source},cp-camcore=on,"
+                    "cp-aif-family=9,cp-camtdl-ports=3,cp-prc-ports=on")
+            ports = (0xf3832300, 0xf3832380, 0xf3932300, 0xf3932380,
+                     0xf3858200, 0xf3858280, 0xf3858300, 0xf3858380,
+                     0xf3580200, 0xf3580280, 0xf3582200, 0xf3582300, 0xf3582400, 0xf35a1200)
+            with QTest(directory, opts) as q:
+                configure_frame_clock(q)
+                q.writel(0xf3582280, 0x101)
+                for elapsed in (PERIOD_NS + PHASE_NS, PERIOD_NS):
+                    for port in ports:
+                        q.writel(port, 0x20803)
+                    q.step(elapsed - 1)
+                    for port in ports:
+                        self.assertEqual(q.readl(port), 0x20803, hex(port))
+                    q.step(1)
+                    for port in ports:
+                        self.assertEqual(q.readl(port), 0x20802, hex(port))
+                    self.assertEqual(q.readl(0xf3582280), 0x101)
+                    q.writel(IIF + 0x48, 1)
+
     def test_sensor_continues_without_raising_an_unarmed_receiver_irq(self):
         scratch = Path(__file__).resolve().parents[1] / ".tmp"
         scratch.mkdir(exist_ok=True)

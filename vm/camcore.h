@@ -20,7 +20,18 @@ static CamLayer cp_layers[] = {
     { 0xf3830000, 0xf3832000 }, { 0xf3510000, 0xf3511000 },
     { 0xf3920000, 0xf3922000 }, { 0xf3930000, 0xf3932000 },
 };
-static CpRegs *cp_cam_tdl;
+/* Auxiliary AIF channels started by the CP alongside the camera heads.
+ * Only consume observed port controls, never infer PIG events from them. */
+static struct {
+    hwaddr base;
+    unsigned offsets[5];
+    CpRegs *regs;
+} cp_cam_aux[] = {
+    { 0xf3858000, { 0x200, 0x280, 0x300, 0x380 } }, /* CAMTDL2 */
+    { 0xf3580000, { 0x200, 0x280 } },               /* FOPD read */
+    { 0xf3582000, { 0x200, 0x300, 0x400 } },        /* FOPD write */
+    { 0xf35a1000, { 0x200 } },                      /* PRC0 */
+};
 static qemu_irq cp_cam_irq[2];
 static QEMUTimer *cp_cam_end;
 static unsigned cp_cam_active;
@@ -36,8 +47,12 @@ static void cp_camcore_bind(CpRegs *s)
             layer->regs = s;
         }
     }
-    if (s->base == 0xf3a58000 || s->base == 0xf3858000) {
-        cp_cam_tdl = s;
+    /* The board aliases CAMTDL2 to its AIF page when both are enabled. */
+    hwaddr base = s->base == 0xf3a58000 ? 0xf3858000 : s->base;
+    for (unsigned i = 0; i < ARRAY_SIZE(cp_cam_aux); i++) {
+        if (base == cp_cam_aux[i].base) {
+            cp_cam_aux[i].regs = s;
+        }
     }
 }
 
@@ -108,16 +123,20 @@ static bool cp_camcore_take(uint32_t *word)
 static void cp_camcore_frame(void)
 {
     static const unsigned iif[] = { 0x810, 0x910, 0xb10, 0xc10, 0xd10, 0xf10 };
-    static const unsigned ports[][4] = {
-        { 0x400, 0x480 }, { 0x200, 0x380 }, { 0x200, 0x280, 0x480 },
+    static const unsigned ports[][6] = {
+        { 0x400, 0x480 }, { 0x200, 0x380 }, { 0x200, 0x280, 0x300, 0x380, 0x480 },
     };
 
     for (unsigned i = 0; i < ARRAY_SIZE(iif); i++) {
         cp_camcore_take(&cp_sgc1->r[iif[i] / 4]);
     }
-    if (cp_cam_tdl) {
-        for (unsigned off = 0x200; off <= 0x380; off += 0x80) {
-            cp_camcore_take(&cp_cam_tdl->r[off / 4]);
+    for (unsigned i = 0; i < ARRAY_SIZE(cp_cam_aux); i++) {
+        if (!cp_cam_aux[i].regs) {
+            continue;
+        }
+        for (unsigned j = 0; cp_cam_aux[i].offsets[j]; j++) {
+            unsigned off = cp_cam_aux[i].offsets[j];
+            cp_camcore_take(&cp_cam_aux[i].regs->r[off / 4]);
         }
     }
     for (unsigned i = 0; i < ARRAY_SIZE(cp_layers); i++) {
