@@ -193,6 +193,14 @@ CP = {
     "seq_face_setup": (0x51e974,), "seq_face_enabled": (0x51e9a2,),
     "seq_face_res1": (0x51ea24,), "seq_face_res2": (0x51ea50,),
     "seq_face_work": (0x51ed0c,),
+    "cam_l2_error": (0x532508,),
+    "cam_pig_arm": (0x7cd6d0, 2, 5), "cam_pig_irq": (0x264120,),
+    "cam_pig_end": (0x263f2c,), "cam_pig_start_enable": (0x7d9f5e,),
+    "cam_pig_register": (0x7da02c, 1, 5), "cam_pig_result": (0x7da030,),
+    "cam_pig_enable": (0x7da076,), "cam_pig_ack": (0x7dbf3a,),
+    "aif_param": (0x26bdd4,), "aif_result": (0x26bdd8,),
+    "cam_pig_start_register": (0x7d9f3a, 1, 5),
+    "cam_pig_dispatch": (0x26414c,), "cam_l0_callback": (0x7cd8cc,),
     "cam_head_result": (0x531644,), "cam_l0_result": (0x532694,),
     "cam_iif_pre_result": (0x53269e,), "cam_iif_post_result": (0x5326a8,),
     "cam_l0_arm": (0x53270e,), "cam_l0_signal": (0xbc4958,),
@@ -323,6 +331,21 @@ def decode(event, registers, words):
         return registers[:2]
     if event in ("cam_head_result", "cam_refresh_flags"):
         return registers[1]
+    if event == "cam_l2_error":
+        return hex(registers[1])
+    if event == "cam_pig_ack":
+        return {"base": hex(registers[0]), "status": hex(registers[3])}
+    if event == "cam_pig_start_enable":
+        return {"base": hex(registers[1]), "value": hex(registers[2])}
+    if event in ("aif_param", "aif_result", "cam_pig_result"):
+        return registers[0]
+    if event in ("cam_pig_register", "cam_pig_start_register"):
+        return {"tag": hex(registers[0]), "descriptor": [hex(w) for w in words]}
+    if event == "cam_pig_enable":
+        return {"base": hex(registers[0]), "value": hex(registers[1])}
+    if event == "cam_pig_arm":
+        return {"endpoint": hex(registers[0]), "mask": hex(registers[1]),
+                "method": hex(registers[3]), "descriptor": [hex(w) for w in words]}
     if event in ("cam_l0_result", "cam_iif_pre_result", "cam_iif_post_result",
                  "cam_l0_wait", "cam_l0_poll", "cam_refresh_count"):
         return registers[0]

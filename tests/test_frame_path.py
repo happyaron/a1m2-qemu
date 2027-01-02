@@ -122,6 +122,16 @@ class CameraProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "submission"):
             observe.require_opd_job(trace)
 
+    def test_pig_registration_and_acknowledgment_use_different_registers(self):
+        arm = observe.decode("cam_pig_start_enable", [4, 0xf3410000, 0xc000000, 0], [])
+        self.assertEqual(arm, {"base": "0xf3410000", "value": "0xc000000"})
+        ack = observe.decode("cam_pig_ack", [0xf3410000, 0, 0, 0x4000000], [])
+        self.assertEqual(ack, {"base": "0xf3410000", "status": "0x4000000"})
+        self.assertEqual(observe.decode("cam_pig_start_register", [0x24100000, 1, 2, 3],
+                                        [1, 0, 0x264121, 0, 4]),
+                         {"tag": "0x24100000", "descriptor": ["0x1", "0x0", "0x264121", "0x0", "0x4"]})
+        self.assertEqual(observe.decode("cam_l2_error", [0, 0x2a06, 0, 0], []), "0x2a06")
+
     def test_capture_refresh_keeps_arm_poll_and_signal_distinct(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as work:
             log = Path(work) / "cp.log"
