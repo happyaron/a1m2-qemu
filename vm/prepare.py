@@ -27,6 +27,8 @@ def sha256(path):
 
 # Byte ranges in the ILCE-1M2 4.00 dictionary. No model data is bundled.
 SLOTS = {
+    5: dict(start=4_058_320, size=2_546_112,
+            sha256="b83620bfbf0e695768043cc59be3aa4fcee034445e45e8925b681a1ae12fa1f6"),
     7: dict(start=9_179_216, size=1_808_960,
             sha256="42f735d7b31471fe811e6cfbf2e49104be59d1e0a3f17879175cab4dfd619ea4"),
     8: dict(start=10_988_208, size=3_978_368,
