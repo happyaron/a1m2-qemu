@@ -12,7 +12,8 @@ This is an independent research project. The scripts adapt a public emulator to 
 | [HeMu32/Sony_Camera_Detection_Models](https://github.com/HeMu32/Sony_Camera_Detection_Models) | α1 II graph layout and dispatch notes | Reference for slot boundaries, selectors and bindings |
 | [Unicorn](https://github.com/unicorn-engine/unicorn) | 2.1.4 | Isolated ARM and Thumb replay |
 | [VeriSilicon/TIM-VX](https://github.com/VeriSilicon/TIM-VX/tree/702715d714277376d7ff466b7b72833ff57564c1) | `702715d714277376d7ff466b7b72833ff57564c1` | Optional 6.4.15 OpenVX imports and NBG parser source |
-| [VeriSilicon/TIM-VX](https://github.com/VeriSilicon/TIM-VX/tree/ec77be3a312f2e5cf3ba50d788bd78cfc9827fb8) | `ec77be3a312f2e5cf3ba50d788bd78cfc9827fb8` | Optional 6.4.8 x86-64 graph execution |
+| [VeriSilicon/TIM-VX](https://github.com/VeriSilicon/TIM-VX/tree/ec77be3a312f2e5cf3ba50d788bd78cfc9827fb8) | `ec77be3a312f2e5cf3ba50d788bd78cfc9827fb8` | Optional 6.4.8 x86-64 RGB execution |
+| [VeriSilicon/TIM-VX](https://github.com/VeriSilicon/TIM-VX/tree/6e38e64a1a1d359803fe4a49225c7e20dea06093) | `6e38e64a1a1d359803fe4a49225c7e20dea06093` | Optional 6.4.14 x86-64 segmentation execution |
 
 ## Licensing
 

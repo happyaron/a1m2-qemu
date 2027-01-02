@@ -1,4 +1,8 @@
 // Run an externally supplied NBG graph and raw input tensors in the x86 SDK.
+#ifdef VSIM_NBG_6414
+#include <dlfcn.h>
+#include <stdbool.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,6 +105,19 @@ int main(int argc, char **argv) {
         CHECK(vxCopyTensorPatch(b.tensor, b.rank, start, b.shape, b.stride,
                                 buf, VX_WRITE_ONLY, VX_MEMORY_TYPE_HOST));
     }
+#ifdef VSIM_NBG_6414
+    // The 6.4.14 file importer leaves the simulator in source-graph mode.
+    // Select compiled NBG execution for this single-graph process. The SDK
+    // has already verified the original graph, including its SRAM demands.
+    void *emulator = dlopen("libEmulator.so", RTLD_NOLOAD | RTLD_LAZY);
+    bool *nbg = emulator ? dlsym(emulator, "_ZN8_VXState5m_nbgE") : NULL;
+    if (!nbg) {
+        fprintf(stderr, "Missing 6.4.14 simulator NBG mode\n");
+        return 1;
+    }
+    *nbg = true;
+    dlclose(emulator);
+#endif
     CHECK(vxProcessGraph(graph));
     for (unsigned i = inputs; i < total; i++) {
         Buffer b = io[i];

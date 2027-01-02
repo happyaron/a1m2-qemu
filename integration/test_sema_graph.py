@@ -1,8 +1,8 @@
 """Local x86 SDK runs with synthetic tensors and externally supplied stock graphs.
 
 Set A1M2_FIRMWARE, TIM_VX_SDK (parser checkout), and TIM_VX_RGB_SDK
-(6.4.8 runtime). Set A1M2_RUN_SEMA_GRAPH=1 to opt into slot 5 execution;
-the available 6.4.8 runtime currently rejects its graph verification.
+(6.4.8 runtime). For slot 5 execution set A1M2_RUN_SEMA_GRAPH=1 and
+TIM_VX_SEMA_SDK to the 6.4.14 runtime.
 No firmware, photographs, or captured run inputs are bundled.
 """
 from hashlib import sha256
@@ -12,7 +12,10 @@ import subprocess
 import tempfile
 import unittest
 
-from vm import rgb_host
+from vm import rgb_host, sema_host
+from vm.frame_source import pattern_frames
+from vm.sema_frame import level0
+from vm.sema_pixels import first_mask, planar_rgb, resize_uyvy
 from vm.prepare import DEV, ROOT, SLOTS
 
 
@@ -64,13 +67,6 @@ class SemaGraphTests(unittest.TestCase):
                 self.assertEqual(result.stderr, b"")
             return outputs
 
-    @unittest.skipUnless(os.environ.get("A1M2_RUN_SEMA_GRAPH") == "1",
-                         "Set A1M2_RUN_SEMA_GRAPH=1 for experimental slot 5 execution")
-    def test_two_input_segmentation_execution(self):
-        outputs = self.execute(5, [bytes(320 * 180 * 3), bytes(320 * 180)])
-        self.assertEqual([len(data) for data in outputs], [320 * 180])
-        self.assertNotEqual(outputs[0], bytes([0x5a]) * (320 * 180))
-
     def test_unchanged_single_input_cli(self):
         outputs = self.execute(7, [bytes(128 * 128 * 3)])
         self.assertEqual([len(data) for data in outputs], [3, 3072, 3, 3])
@@ -86,6 +82,25 @@ class SemaGraphTests(unittest.TestCase):
         rgb, prior = bytes(320 * 180 * 3), bytes(320 * 180)
         self.execute(5, [rgb, prior[:-1]], expected_status=1)
         self.execute(5, [rgb, prior + b"\x00"], expected_status=1)
+
+
+@unittest.skipUnless(os.environ.get("A1M2_RUN_SEMA_GRAPH") == "1",
+                     "Set A1M2_RUN_SEMA_GRAPH=1 for the 6.4.14 stock simulator replay")
+class StockSegmentationTests(unittest.TestCase):
+    def test_unchanged_graph_on_synthetic_prc_frame(self):
+        slot = SLOTS[5]
+        with (DEV / "nflasha15_unpacked/data/ai_dict/default/default.nab").open("rb") as nab:
+            nab.seek(slot["start"])
+            graph = nab.read(slot["size"])
+        plane = level0(next(pattern_frames()))
+        image = planar_rgb(resize_uyvy(plane))
+        scratch = ROOT / ".tmp"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            exe = sema_host.build_simulator(directory)
+            mask = sema_host.simulate(exe, graph, image, first_mask())
+        self.assertEqual(sha256(mask).hexdigest(),
+                         "7cfc6c147884df7ad8ff1aa152fd0f9a2b1c30b1075f9cd148ab0945e30c330c")
 
 
 if __name__ == "__main__":
