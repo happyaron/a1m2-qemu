@@ -85,6 +85,31 @@ class CameraProbeTests(unittest.TestCase):
         self.assertEqual(result["hits"]["dfs_early_return"], 1)
         self.assertEqual(result["hits"]["dfs_continue"], 0)
 
+    def test_dfs_requires_an_ordered_native_release(self):
+        path = [
+            ("dfs_scu_request", 0x101), ("dfs_scu_start", None),
+            ("dfs_scu_compare", {"current": 0, "target": 1}),
+            ("dfs_state_write", 1, "0x4fcf0a"),
+            ("dfs_scu_poll", {"current": 1, "target": 1}),
+            ("dfs_notify", 4), ("dfs_command", 4), ("dfs_set_fixed", None),
+            ("dfs_state_write", 2, "0x4fc984"), ("dfs_continue", None),
+        ]
+
+        def check(rows):
+            observe.require_dfs({"cp": {"dfs": rows}})
+
+        check(path)
+        check(path[:2] + [("dfs_scu_compare", {"current": 1, "target": 1})] + path[5:])
+        for index in (0, 1, 4, 5, 6, 7, 8, 9):
+            with self.subTest(index), self.assertRaises(ValueError):
+                check(path[:index] + path[index+1:])
+        with self.assertRaisesRegex(ValueError, "readback"):
+            check([("dfs_scu_request", 2)] + path[1:])
+        with self.assertRaisesRegex(ValueError, "store"):
+            check(path[:8] + [("dfs_state_write", 2, "0x4fcf0a")] + path[9:])
+        with self.assertRaises(ValueError):
+            check(path[:-1] + [("dfs_state_write", 0, "0x4fc8f4"), path[-1]])
+
     def test_receiver_and_source_addresses_remain_distinct(self):
         self.assertEqual(observe.decode("opd_output", [9, 0, 0x100, 0], []),
                          {"channel": 0, "address": "0x100"})

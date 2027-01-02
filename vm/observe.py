@@ -452,6 +452,7 @@ def events(path):
     counts, samples, totals, order = {}, {}, {}, []
     ec_writers, sensor_writers = {}, {}
     handshake = []
+    dfs = []
     clock = []
     for line in path.read_text().splitlines():
         if line.startswith("# probe "):
@@ -469,6 +470,8 @@ def events(path):
             handshake.append(event)
         counts[event] = max(counts.get(event, 0), int(number))
         values = [int(value, 16) for value in raw]
+        if event == "dfs_state_write":
+            dfs.append((event, values[0], hex(values[1])))
         if (event.startswith(("ec_", "opd_", "cam_step_", "idt_", "dfs_"))
                 and event.endswith("_write") and event != "ec_state_write"):
             value, pc, lr, size = values
@@ -485,10 +488,17 @@ def events(path):
                      "vd_cam_result") and int(number) <= 64:
             clock.append((event, int(number), *values[:2]))
         sample = decode(event, values[:4], values[4:])
+        if event in ("dfs_scu_request", "dfs_scu_start", "dfs_scu_compare", "dfs_scu_poll",
+                     "dfs_notify", "dfs_command", "dfs_set_fixed", "dfs_continue"):
+            row = (event, sample)
+            if not dfs or dfs[-1] != row:
+                dfs.append(row)
         if sample is not None:
             samples.setdefault(event, []).append(sample)
     result = {"final_counts": bool(totals), "hits": counts | totals, "samples": samples,
               "first_hits": order}
+    if dfs:
+        result["dfs"] = dfs
     if handshake:
         result["handshake"] = handshake
     if clock:
@@ -678,6 +688,35 @@ def require_frame_clock(trace):
                f["mask"] & f["signal"] & 0x40 and 0 < f["delta"] < 33367 and f["status"] == 0
                for f in cp.get("clock", [])):
         raise ValueError("No successful VD_CamOut wait paired with a routed output event")
+
+
+def require_dfs(trace):
+    """Require the native clock transition, fixed-mode message and capture branch in order."""
+    target = None
+    stage = "request"
+    for event, value, *pc in trace["cp"].get("dfs", []):
+        if event == "dfs_scu_request":
+            target = value & 0xff
+            stage = "go"
+        elif stage == "go" and event == "dfs_scu_start":
+            stage = "readback"
+        elif stage == "readback" and event in ("dfs_scu_compare", "dfs_scu_poll"):
+            if value["current"] == value["target"] == target:
+                stage = "notification"
+        elif stage == "notification" and event == "dfs_notify" and value == 4:
+            stage = "command"
+        elif stage == "command" and event == "dfs_command" and value == 4:
+            stage = "handler"
+        elif stage == "handler" and event == "dfs_set_fixed":
+            stage = "store"
+        elif event == "dfs_state_write":
+            if stage == "store" and value == 2 and pc == ["0x4fc984"]:
+                stage = "capture"
+            elif stage == "capture":
+                stage = "request"
+        elif stage == "capture" and event == "dfs_continue":
+            return
+    raise ValueError(f"Incomplete DFS transition, waiting for {stage}")
 
 
 def require_mount(trace):
@@ -877,6 +916,8 @@ if __name__ == "__main__":
                       help="Also require CP AF-ON and half-press interrupts with both levels")
     read.add_argument("--require-frame-clock", action="store_true",
                       help="Require IIF interrupt service and a released VD_CamOut wait")
+    read.add_argument("--require-dfs", action="store_true",
+                      help="Require a matching SCU mode, native fixed notification and capture continuation")
     read.add_argument("--require-feed", type=Path, metavar="FILE",
                       help="Require native frame progress and matching first two RGB24 feed frames")
     read.add_argument("--require-mount", action="store_true",
@@ -898,6 +939,8 @@ if __name__ == "__main__":
             require_load(trace)
         if options.require_frame_clock:
             require_frame_clock(trace)
+        if options.require_dfs:
+            require_dfs(trace)
         if options.require_feed:
             require_feed(trace, options.require_feed)
         if options.require_mount:
