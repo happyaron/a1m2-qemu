@@ -45,7 +45,11 @@ def recorded_frame(feed_path: Path, trace: dict) -> bytes:
     writes = trace.get("adam_writes", [])
     if not writes or writes[0]["bytes"] != LEVEL0_BYTES:
         raise ValueError("Expected a complete level-0 frame as the first Adam write")
-    expected = writes[0]["sha256"]
+    return find_frame(feed_path, writes[0]["sha256"])
+
+
+def find_frame(feed_path: Path, expected: str) -> bytes:
+    """Find a complete RGB frame whose modeled DMA matches the given digest."""
     with feed_path.open("rb") as source:
         size = os.fstat(source.fileno()).st_size
         if not size or size % FRAME_BYTES:
@@ -54,4 +58,4 @@ def recorded_frame(feed_path: Path, trace: dict) -> bytes:
             frame = level0(rgb)
             if sha256(frame).hexdigest() == expected:
                 return frame
-    raise ValueError("No modeled feed frame matches the first Adam write")
+    raise ValueError("No modeled feed frame matches the Adam write")

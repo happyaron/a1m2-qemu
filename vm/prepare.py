@@ -35,6 +35,10 @@ SLOTS = {
             sha256="42f735d7b31471fe811e6cfbf2e49104be59d1e0a3f17879175cab4dfd619ea4"),
     8: dict(start=10_988_208, size=3_978_368,
             sha256="28782d52ac73d7a537a2576bd8f9e4e6b5f7ccd23a420093e1a1a14b556d06f9"),
+    14: dict(start=27_107_888, size=131_840,
+             sha256="d2aaef4a2f9cfdab11e0590e9c4a73c28d8932357269a1d496ff667f055baf71"),
+    18: dict(start=36_523_888, size=1_762_048,
+             sha256="84a35252118fa92ed7a5e36e7f16d5f8b00f0ab6b901d5ba3d83cbc5a4a10e75"),
 }
 R6_SIZE = 1_620_288
 R6_SHA256 = "6de2dfd907c6228443f2b59255887f3380f4ed81e2101aea629b8e7033b56ff2"

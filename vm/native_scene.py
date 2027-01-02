@@ -34,11 +34,11 @@ def box_weights(source, target):
                     for sample in range(left // target, (right + target - 1) // target))
 
 
-def resize_uyvy(frame):
+def resize_uyvy(frame, width=SIZE, height=SIZE):
     """Approximate the programmed resize with area averages and half-up rounding."""
     if len(frame) != sema_frame.LEVEL0_BYTES:
         raise ValueError("Expected 640x360 packed UYVY")
-    vertical = tuple(box_weights(360, SIZE))
+    vertical = tuple(box_weights(360, height))
 
     def plane(width, output_width, step, offset):
         horizontal = tuple(box_weights(width, output_width))
@@ -49,10 +49,10 @@ def resize_uyvy(frame):
             for row in vertical for column in horizontal
         )
 
-    packed = bytearray(2 * PIXELS)
-    packed[1::2] = plane(640, SIZE, 2, 1)
-    packed[::4] = plane(320, SIZE // 2, 4, 0)
-    packed[2::4] = plane(320, SIZE // 2, 4, 2)
+    packed = bytearray(2 * width * height)
+    packed[1::2] = plane(640, width, 2, 1)
+    packed[::4] = plane(320, width // 2, 4, 0)
+    packed[2::4] = plane(320, width // 2, 4, 2)
     return bytes(packed)
 
 
@@ -60,8 +60,38 @@ def planar_rgb(packed):
     return sema.pixels.planar_rgb(packed, PIXELS)
 
 
-class SceneMachine(sema.SegmentationMachine):
+class PlanarMachine(sema.SegmentationMachine):
+    """One packed YUV resize followed by the same Q11 planar converter."""
+
+    def transfer(self):
+        w, h = self.width, self.height
+        scaled, rgb = self.scaled, self.rgb
+        area = w * h
+        limit = (h - 1) << 16 | (w - 1)
+        if [op["irq"] for op in self.stages] == [141]:
+            registers = tuple(self.word(sema.RESIZE + off)
+                              for off in (0x100, 0x110, 0x80, 0x88, 0x9c, 0xa4, 0xb0))
+            if registers != (self.source, scaled, 0x01680280, 1280, limit, limit, w * 2):
+                raise ValueError("Unexpected planar resize registers")
+            frame = self.cpu.mem_read(self.source, sema_frame.LEVEL0_BYTES)
+            self.cpu.mem_write(scaled, resize_uyvy(frame, w, h))
+            return
+
+        registers = tuple(self.word(sema.CONVERT + off)
+                          for off in (0x78, 0x7c, 0x40, 0x44, 0x48, 0x50, 0x58, 0x60, 0x68, 0x70))
+        expected = (h << 16 | w, 2, w * 2, w, scaled, 0, 0, rgb, rgb + area, rgb + 2 * area)
+        if ([op["irq"] for op in self.stages] != [141, 140] or registers != expected or
+                self.words(sema.CONVERT + 0x80, 6) !=
+                (0x800, 0x08000c99, 0x3c423e81, 0x0ed80800, 0, 0x00808000) or
+                self.words(sema.CONVERT + 0xa0, 5) != (0, 1, 1, 0, 0x00ffffff)):
+            raise ValueError("Unexpected planar converter registers")
+        self.cpu.mem_write(rgb, sema.pixels.planar_rgb(self.cpu.mem_read(scaled, 2 * area), area))
+
+
+class SceneMachine(PlanarMachine):
     list_base = LIST
+    width = height = SIZE
+    scaled, rgb = SCALED, RGB
     completion_level = 1
     operations = 2
 
@@ -69,26 +99,6 @@ class SceneMachine(sema.SegmentationMachine):
         source, = unpack_from("<I", data, 0x78)
         super().__init__(data, exe, source)
         self.cpu.mem_write(self.source, frame)
-
-    def transfer(self):
-        if [op["irq"] for op in self.stages] == [141]:
-            registers = tuple(self.word(sema.RESIZE + off)
-                              for off in (0x100, 0x110, 0x80, 0x88, 0x9c, 0xa4, 0xb0))
-            if registers != (self.source, SCALED, 0x01680280, 1280, 0x00df00df, 0x00df00df, 448):
-                raise ValueError("Unexpected scene resize registers")
-            frame = self.cpu.mem_read(self.source, sema_frame.LEVEL0_BYTES)
-            self.cpu.mem_write(SCALED, resize_uyvy(frame))
-            return
-
-        registers = tuple(self.word(sema.CONVERT + off)
-                          for off in (0x78, 0x7c, 0x40, 0x44, 0x48, 0x50, 0x58, 0x60, 0x68, 0x70))
-        expected = (0x00e000e0, 2, 448, 224, SCALED, 0, 0, RGB, RGB + PIXELS, RGB + 2 * PIXELS)
-        if ([op["irq"] for op in self.stages] != [141, 140] or registers != expected or
-                self.words(sema.CONVERT + 0x80, 6) !=
-                (0x800, 0x08000c99, 0x3c423e81, 0x0ed80800, 0, 0x00808000) or
-                self.words(sema.CONVERT + 0xa0, 5) != (0, 1, 1, 0, 0x00ffffff)):
-            raise ValueError("Unexpected scene converter registers")
-        self.cpu.mem_write(RGB, planar_rgb(self.cpu.mem_read(SCALED, 2 * PIXELS)))
 
 
 class SceneNetwork(sema.AdamNetwork):
