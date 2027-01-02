@@ -88,7 +88,7 @@ static void on_hit(unsigned cpu, void *data)
     funlockfile(logfile);
 }
 
-/* Trace the sequence inputs used by 0x901432, including writes inside
+/* Trace camera scheduling, OPD and exposure inputs, including writes inside
  * larger little-endian copies. Keep the first store even if it writes zero.
  * LR helps distinguish callers of a shared copy routine. */
 static void ec_input(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, unsigned pc)
@@ -98,6 +98,12 @@ static void ec_input(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, un
         const char *event;
         unsigned hits, last_pc, last_lr, last_value;
     } watch[] = {
+        {0x1616f02, "cam_step_request_write"}, {0x1616f06, "cam_step_enable_write"},
+        {0x19500bc, "idt_sync_write"}, {0x14f70f0, "opd_index_write"},
+        /* SyncOpdController tails. Only stores from the CP are visible here. */
+        {0x1f3d1d5, "opd_a_sequence_write"}, {0x1f3d1d6, "opd_a_valid_write"},
+        {0x1f3d1e4, "opd_a_status_write"}, {0x1f3da3d, "opd_b_sequence_write"},
+        {0x1f3da3e, "opd_b_valid_write"}, {0x1f3da4c, "opd_b_status_write"},
         {0x1f149fb, "ec_changed_write"}, {0x1f152ec, "ec_ready_write"},
         {0x1f153c0, "ec_previous_write"}, {0x1f18c24, "ec_alt_write"},
         {0x1f18c25, "ec_alt_valid_write"}, {0x1f18c56, "ec_sequence_write"},
@@ -146,7 +152,12 @@ static void ec_input(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, un
  * exposure-control block. Preserve each change and its originating PC. */
 static void ec_store(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, void *data)
 {
-    if (addr >= 0x1f149ec && addr <= 0x1f1aa1e) {
+    /* Include stores up to 16 bytes wide that start below each field. */
+    if ((addr >= 0x1f149ec && addr <= 0x1f1aa1e) ||
+        (addr >= 0x1616ef3 && addr <= 0x1616f06) ||
+        (addr >= 0x19500ad && addr <= 0x19500bc) ||
+        (addr >= 0x14f70e1 && addr <= 0x14f70f0) ||
+        (addr >= 0x1f3d1c6 && addr <= 0x1f3da4c)) {
         ec_input(cpu, info, addr, GPOINTER_TO_UINT(data));
         return;
     }

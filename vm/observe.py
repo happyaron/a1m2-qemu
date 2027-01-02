@@ -124,6 +124,16 @@ CP = {
     "ec_work_queue": (0x934816,), "ec_worker": (0x93483e,), "ec_compute": (0x93493a,),
     "ec_ready_store": (0x358ff8,), "ec_copy": (0x90fcd0,),
     "ec_seq": (0x901432,), "ec_seq_changed": (0x90147e,), "ec_seq_check": (0x90166e,),
+    # Distinguish a missing request, a failed acquisition and an inactive IDT.
+    "cam_step_request": (0x78ff9e,), "cam_step_acquire": (0x790006,),
+    "cam_step_primary": (0x790048,), "cam_step_fallback": (0x790060,),
+    "idt_update": (0x533174,), "idt_update_lock": (0x533184,),
+    "idt_params_copy": (0x5331aa,), "idt_resource": (0x52a7fc,),
+    "idt_sync": (0x5330ec,), "idt_sync_state": (0x53310c,),
+    "idt_dispatch": (0x533122,), "opd_process": (0x328a2c,),
+    "opd_output": (0x328c08,), "opd_staging": (0x328c5a,),
+    "opd_decode": (0x322978, 2, 1), "opd_status": (0x322ab2,),
+    "opd_copy": (0x328f08,), "opd_publish": (0x328f10,),
     "idt_address": (0x32a0ea,), "idt_version": (0x32a202, 0, 1),
     "idt_init": (0x32a0fc,), "resource_get": (0x504f34, 0, 4),
     "idt_get": (0x505864,), "idt_top": (0x505b24,), "idt_activate": (0x505d54,),
@@ -284,6 +294,17 @@ def decode(event, registers, words):
         return {"event": words[0], "handler": hex(registers[2])}
     if event == "ec_state_write":
         return {"state": hex(registers[0]), "writer": hex(registers[1])}
+    if event == "idt_sync_state":
+        return registers[1]
+    if event == "opd_output":
+        return {"channel": registers[1], "address": hex(registers[2])}
+    if event == "opd_decode" and words:
+        return {"address": hex(registers[2]), "status": hex(words[0])}
+    if event in ("cam_step_request", "cam_step_acquire", "cam_step_primary", "cam_step_fallback",
+                 "idt_update_lock", "idt_resource", "opd_status", "opd_publish"):
+        return registers[0]
+    if event in ("idt_update", "opd_staging"):
+        return hex(registers[0])
     if event == "idt_address":
         return hex(registers[0] | registers[1] << 32)
     if event == "idt_version" and words:
@@ -366,7 +387,7 @@ def clock_samples(rows):
 
 def events(path):
     counts, samples, totals, order = {}, {}, {}, []
-    ec_writers = {}
+    ec_writers, sensor_writers = {}, {}
     handshake = []
     clock = []
     for line in path.read_text().splitlines():
@@ -385,9 +406,11 @@ def events(path):
             handshake.append(event)
         counts[event] = max(counts.get(event, 0), int(number))
         values = [int(value, 16) for value in raw]
-        if event.startswith("ec_") and event.endswith("_write") and event != "ec_state_write":
+        if (event.startswith(("ec_", "opd_", "cam_step_", "idt_"))
+                and event.endswith("_write") and event != "ec_state_write"):
             value, pc, lr, size = values
-            writer = ec_writers.setdefault(event, {}).setdefault(
+            writers = ec_writers if event.startswith("ec_") else sensor_writers
+            writer = writers.setdefault(event, {}).setdefault(
                 hex(pc), {"values": [], "last_lr": None, "widths": []})
             if value not in writer["values"]:
                 writer["values"].append(value)
@@ -409,6 +432,8 @@ def events(path):
         result["clock"] = clock_samples(clock)
     if ec_writers:
         result["ec_writers"] = ec_writers
+    if sensor_writers:
+        result["sensor_writers"] = sensor_writers
     return result
 
 

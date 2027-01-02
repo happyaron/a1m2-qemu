@@ -27,3 +27,17 @@ python3 -B vm/frame_source.py private/clip.rgb --video clip.mkv --frames 8
 ```
 
 Choose one input. The default moving square needs only Python. Image conversion uses Pillow. Video conversion uses FFmpeg. Output is headerless packed RGB24, top to bottom, 640 × 480, exactly 921,600 bytes per frame. The tool prints a SHA-256 per frame and refuses to overwrite an existing file. This is a host interface. Guest image format and layout depend on the active peripheral.
+
+## Trace the measurement path
+
+Build the observer, then follow [the paired control run](recognition.md) with the timing, empty mount and IDT options. The CP section of the report separates execution counts from the `sensor_writers` table. The latter records stores, including writes overlapping a watched byte, by instruction address and last caller. The plugin cannot see device DMA directly.
+
+| Question | Probe or field |
+| --- | --- |
+| Did firmware request the adjustment step? | `cam_step_request`, `cam_step_acquire`, `cam_step_enable_write` |
+| Did firmware supply IDT parameters? | `idt_update`, `idt_update_lock`, `idt_params_copy`, `idt_sync_write` |
+| Did the vertical post-processing task dispatch the IDT work? | `idt_resource`, `idt_sync_state`, `idt_dispatch` |
+| Did the CP process or publish a measurement? | `opd_process`, `opd_staging`, `opd_decode`, `opd_copy`, `opd_publish` |
+| Did either output reach exposure control? | `opd_a_sequence_write`, `opd_b_sequence_write`, corresponding valid bytes and `ec_seq_changed` |
+
+The camera-step flag is also used by the adjustment sequencer. Its value alone cannot diagnose normal preview. Repeated zeros from the startup clear and status 8 from buffer initialization are insufficient evidence of an OPD job. Check the first-hit order and the writer addresses.
