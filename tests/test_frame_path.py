@@ -54,6 +54,20 @@ class CameraProbeTests(unittest.TestCase):
         self.assertEqual(result["sensor_writers"]["idt_sync_write"]["0x44"]["widths"], [1])
         self.assertEqual(list(result["ec_writers"]), ["ec_sequence_write"])
 
+    def test_dfs_immediate_and_polled_mode_comparisons(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as work:
+            log = Path(work) / "cp.log"
+            log.write_text(
+                "1 0 dfs_upm_event 1 0xca37d6 2 0 0xca357b 0\n"
+                "2 0 dfs_scu_request 1 0xca2cdc 2 0 0 0\n"
+                "3 0 dfs_scu_compare 1 0xca3ef4 0 0 0 0 2\n"
+                "4 0 dfs_scu_poll 1 0xca3ffa 2 0 0 0 2\n")
+            samples = observe.events(log)["samples"]
+        self.assertEqual(samples["dfs_upm_event"], [{"event": 2, "handler": "0xca357b"}])
+        self.assertEqual(samples["dfs_scu_request"], [2])
+        self.assertEqual(samples["dfs_scu_compare"], [{"current": 0, "target": 2}])
+        self.assertEqual(samples["dfs_scu_poll"], [{"current": 2, "target": 2}])
+
     def test_dfs_command_state_and_branch_are_separate(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as work:
             log = Path(work) / "cp.log"

@@ -26,7 +26,8 @@ QEMU = EMU / "third_party/qemu-11.1.4"
 PLUGIN = EMU / "inputs/1m2-observe.so"
 # AP ELF offsets in the first, zero-based executable LOAD segment. CP addresses
 # are Thumb PCs, with bit zero clear. Optional fields denote a register and the
-# number of little-endian words in the message at that register.
+# number of little-endian words in the message at that register. For r4 or
+# r5 with length zero, the extra field is the register value itself.
 DICTIONARY = {
     "dic_init": (0x83d4,), "dic_init_command": (0x7a64,),
     "dic_send": (0x7b24, 1, 1), "dic_send_return": (0x7b28,),
@@ -119,6 +120,12 @@ CP = {
     "capcon_handler": (0x4fdaaa, 1, 7),
     "ee_stage": (0x4fc5d0,), "ee_dispatch": (0x4fc604,),
     "ee_stage_done": (0xbb4148,), "ee_complete": (0x4ff688,),
+    "dfs_upm_ready": (0x5e6b24,), "dfs_upm_transition": (0xca3766,),
+    "dfs_upm_event": (0xca37d6,), "dfs_scu_request": (0xca2cdc,),
+    "dfs_scu_start": (0xca2ce2,), "dfs_scu_compare": (0xca3ef4, 4, 0),
+    "dfs_scu_poll": (0xca3ffa, 5, 0), "dfs_scu_immediate": (0xca3f00,),
+    "dfs_scu_delayed": (0xca402c,), "dfs_notify": (0xca3afc,),
+    "dfs_notify_result": (0xca3b86,), "dfs_camera_ready": (0x4fc8c8,),
     "dfs_command": (0x4fc8d6,), "dfs_set_fixed": (0x4fc962,),
     "dfs_state": (0xbb3fc0,), "dfs_check": (0x5143a8,),
     "dfs_early_return": (0x514fb2,), "dfs_continue": (0x5143ae,),
@@ -312,9 +319,16 @@ def decode(event, registers, words):
         if len(words) == 13:
             result["callback"] = hex(words[12])
         return result
-    if event in ("dfs_command", "dfs_state"):
+    if event in ("dfs_command", "dfs_state", "dfs_notify"):
         return registers[1]
-    if event == "dfs_check":
+    if event == "dfs_scu_compare":
+        return {"current": registers[0], "target": words[0]}
+    if event == "dfs_scu_poll":
+        return {"current": words[0], "target": registers[0]}
+    if event == "dfs_upm_event":
+        return {"event": registers[0], "handler": hex(registers[2])}
+    if event in ("dfs_check", "dfs_upm_ready", "dfs_upm_transition", "dfs_scu_request",
+                 "dfs_notify_result", "dfs_camera_ready"):
         return registers[0]
     if event == "capture_mode_word":
         return hex(registers[1])
@@ -814,6 +828,9 @@ def live_preview(run, require_running_feed=False):
             "idt_init": idt, "idt_header": hex(version),
             "idt_sync_state": unpack_from("<I", read(0x19500bc, 1))[0],
             "dfs_state": unpack_from("<I", read(0x1225d5c, 1))[0],
+            "dfs_upm_phase": unpack_from("<I", read(0x1970da4, 1))[0],
+            "dfs_scu_request": hex(unpack_from("<I", read(0xf1388f54, 1))[0]),
+            "dfs_scu_current": unpack_from("<I", read(0xf1388f58, 1))[0],
             "cam_step_enable": read(0x1616f04, 1)[2],
             "idt_resources": {k: read(0x1938cb0 + i * 64, 2)[5] for k, i in rows.items()},
             "capture_queue": capture_sample(read),

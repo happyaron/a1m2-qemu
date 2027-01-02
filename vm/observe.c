@@ -75,6 +75,8 @@ static void on_hit(unsigned cpu, void *data)
             g_get_monotonic_time(), cpu, p->event, n, hit->pc);
     for (int i = 0; i < 4; i++)
         fprintf(logfile, " 0x%" PRIx64, r[i]);
+    if (!p->words && p->payload_reg >= 4)
+        fprintf(logfile, " 0x%" PRIx64, r[p->payload_reg]);
     if (p->words && r[p->payload_reg] &&
         qemu_plugin_read_memory_vaddr(r[p->payload_reg], buf, 4*p->words)) {
         for (int i = 0; i < p->words; i++) {
