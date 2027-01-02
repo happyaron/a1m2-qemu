@@ -16,3 +16,14 @@ Run the stock 17-network control first. Keep the optional R6 graph and phase-det
 [COMPUTED] With frame-event mask 3, empty mount and IDT preload, an earlier paired shooting run reached preview step 39 of 40. The selected mask was `0x897f`. Only channel 2 disagreed, requesting `0x307` and reporting `0x326`. Both OPD buffers showed status `0x08` and zero metadata. That status is also an initialization value. It cannot identify the failing peripheral by itself.
 
 Keep all frame files and logs private. See [the paired session procedure](recognition.md) for the boot and control checks.
+
+## Prepare local frames
+
+```sh
+mkdir -p private
+python3 -B vm/frame_source.py private/pair.rgb
+python3 -B vm/frame_source.py private/photos.rgb --image first.jpg second.jpg
+python3 -B vm/frame_source.py private/clip.rgb --video clip.mkv --frames 8
+```
+
+Choose one input. The default moving square needs only Python. Image conversion uses Pillow. Video conversion uses FFmpeg. Output is headerless packed RGB24, top to bottom, 640 × 480, exactly 921,600 bytes per frame. The tool prints a SHA-256 per frame and refuses to overwrite an existing file. This is a host interface. Guest image format and layout depend on the active peripheral.
