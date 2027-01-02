@@ -136,6 +136,24 @@ class SessionCleanupTests(unittest.TestCase):
         ns["_wait_for_ready"].assert_not_called()
         ns["_kill_session"].assert_not_called()
 
+    def test_drain_requests_cp_exit_before_group_cleanup(self):
+        sess = dict(name="test", pid=42, run_dir=str(self.base))
+        calls = mock.Mock()
+        ns = dict(sys=sys, time=time, _resolve_session=mock.Mock(return_value=sess),
+                  _paths_for=function(self.emu, "_paths_for", dict(Path=Path)), _kill_session=calls.kill)
+        stop = function(self.emu, "cmd_stop", ns)
+        args = argparse.Namespace(name="test", all=False, drain=True)
+        monitor = self.base / "cp/monitor.sock"
+        with mock.patch.dict(sys.modules, emu_lib=calls), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(stop(args), 0)
+            self.assertEqual(calls.mock_calls, [mock.call.hmp_raw("quit", monitor, timeout=300),
+                                               mock.call.kill(sess)])
+            calls.reset_mock()
+            calls.hmp_raw.side_effect = TimeoutError
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(stop(args), 0)
+            calls.kill.assert_called_once_with(sess)
+
     def launch_fake_tree(self, path):
         # A shell wrapper, Python runner and TERM-resistant descendant model the
         # upstream runner hierarchy. Only these fixture process groups are killed.

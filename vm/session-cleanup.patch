@@ -215,3 +215,24 @@
  
  
  def cmd_wait_ready(args: argparse.Namespace) -> int:
+@@ -933,3 +945,15 @@
+     sess = _resolve_session(args.name)
++    if args.drain:
++        # A synchronous accelerator job can hold the QEMU main loop longer
++        # than group cleanup allows. Let the CP exit and flush its plugin.
++        from emu_lib import hmp_raw
++        monitor = _paths_for(sess)[3]
++        try:
++            hmp_raw("quit", monitor, timeout=300)
++            deadline = time.monotonic() + 5
++            while monitor.exists() and time.monotonic() < deadline:
++                time.sleep(0.05)
++        except OSError as exc:
++            print(f"CP drain failed, stopping the session directly ({exc})", file=sys.stderr)
+     _kill_session(sess)
+     print(f"Stopped session {sess['name']!r} (pid={sess['pid']}).")
+@@ -1069,2 +1093,4 @@
+     sp.add_argument("--all", action="store_true", help="Stop all active sessions")
++    sp.add_argument("--drain", action="store_true",
++                    help="Let the selected CP finish current inference and flush its trace first")
+     sp.set_defaults(func=cmd_stop)
