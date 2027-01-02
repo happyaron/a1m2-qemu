@@ -150,6 +150,8 @@ By default, the replay stops at the peak-processing device with `stopped_at=jnp_
 
 ### Bird mode in the paired camera
 
+Follow the [bird-eye recipe](bird-eye.md) to reproduce the first valid eye on the reference crop or run your own image.
+
 [COMPUTED] Setting the ordinary Recognition Target preference to Bird changed the live scheduling path. With the [Bird profile](frame-feed.md#run-the-bird-worker), the AP supplied 4 and the CP applied 2. Stock 4.00 first issued segmentation and scene analysis. The initial XED list contained three resizes, three slot 7 executions and a JNP peak search. Its crop plan had already been prepared before the segmentation result. We saw no slot 8 prerequisite for this first scan.
 
 The worker runs the original Adam command handler, native scheduler, stock 6.4.14 simulator calls and native result packer. The CP receives the result through its own SSI and DMA paths. The area filter, edge padding, Q11 conversion and strongest-cell peak model remain approximations. The emulator supplies no eye coordinates directly to the CP. It runs without a lens. Earlier control tests used different isolated crop geometry.

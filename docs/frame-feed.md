@@ -275,6 +275,8 @@ For the optional integration tests, set `A1M2_DETECTOR_TRACE` to the directory c
 
 ## Run the Bird worker
 
+The [bird-eye recipe](bird-eye.md) covers first-time setup, both frame banks, the camera key sequence and automatic report selection.
+
 Use stock 4.00 inputs and the [first-frame procedure](#replay-the-first-frame) for segmentation and scene replies. Both frame banks can occur. For a different single image use `--frame private/one.rgb` in place of `--feed` with both native scripts and regenerate the replies for each captured bank. This preserves the captured commands, marks a changed frame in the report and binds each new reply to the new image. Concatenate the replies into `private/frame.reply`. Keep the original reports for comparison.
 
 The Bird profile changes the AP startup preference for Recognition Target. The ordinary menu changed BK4 item `0x02cf03a7` from 1 to 4. The separate AP RAM preload differs by one byte at `0x9e10a`. The CP settings volume, executable images and network dictionary remain stock.

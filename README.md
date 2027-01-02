@@ -6,6 +6,7 @@ A Linux lab for the ILCE-1M2 4.00 application processor (AP) and camera processo
 
 | Goal | Start here |
 | --- | --- |
+| Run the bird-eye test on a photograph and verify the CP result | [Bird-eye recipe](docs/bird-eye.md) |
 | Understand the architecture and current stall | [Bring-up notes](docs/bring-up.md) |
 | Investigate native sensor delivery | [Frame feed](docs/frame-feed.md) |
 | Boot stock 4.00 and verify the guest dictionary | [Quick start](#quick-start) |
