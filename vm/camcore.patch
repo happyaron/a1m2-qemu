@@ -1,0 +1,74 @@
+--- a/hw/arm/sony-a6700-cp.c
++++ b/hw/arm/sony-a6700-cp.c
+@@ -637,6 +637,7 @@
+     bool ospi_model;
+     bool gap_hs_latch;       /* E9599 cp-hs-latch */
+     bool gap_prc_ports;      /* E9599 cp-prc-ports */
++    bool camcore;
+     bool dfs_clock;
+     bool gap_scu_cmd;        /* E9599 cp-scu-cmd */
+     bool gap_adc_irq;        /* E9599 cp-adc-irq */
+@@ -5164,6 +5165,7 @@
+ }
+ 
+ #include "opd_device.h"
++#include "camcore.h"
+ 
+ static void cp_iif_update(void)
+ {
+@@ -5224,6 +5226,9 @@
+          * Keep the source running without inventing a receiver IRQ. */
+         if (cp_frame_board->frame_file && !(r[0x48 / 4] & 1)) {
+             cp_frame_latch(cp_frame_board, now);
++            if (cp_frame_board->camcore) {
++                cp_camcore_frame();
++            }
+         }
+         if (r[0] & r[0x10 / 4] & r[0x50 / 4] & 1) {
+             r[0x48 / 4] |= 1;
+@@ -5562,6 +5567,9 @@
+ 
+         v = (s->r[word >> 2] & ~mask) | (((uint32_t)val << shift) & mask);
+     }
++    if (cp_camcore_write(s, word, v, (uint32_t)val << (8 * (off & 3)))) {
++        return;
++    }
+     if (s == cp_iif) {
+         if (word == 0x48 || word == 0x4c) {
+             s->r[word / 4] &= ~((uint32_t)val << (8 * (off & 3)));
+@@ -5626,6 +5634,7 @@
+     s->base = base;
+     s->r = g_new0(uint32_t, size / 4);
+     memory_region_init_io(&s->mr, NULL, &cp_regs_ops, s, name, size);
++    cp_camcore_bind(s);
+     memory_region_add_subregion_overlap(sysmem, base, &s->mr, 1);
+     {
+         /* E9413 snapshot state: the register words (one section per window base) */
+@@ -9246,6 +9255,9 @@
+         cp_create_regs(sysmem, name, cp_camtdl_ports_bases[i],
+                        CP_CAMTDL_PORTS_PAGE, false);
+     }
++    if (s->camcore) {
++        cp_camcore_init(sysmem, gic, s);
++    }
+     for (unsigned i = 0; i < s->rdcl0_groups; i++) {
+         /*
+          * [A] cp-rdcl0-groups: for each of the first N groups (E9291 §8.1),
+@@ -9928,6 +9940,7 @@
+ CP_GAP_PROP(gap_prc_ports, "cp-prc-ports")
+ CP_GAP_PROP(gap_scu_cmd, "cp-scu-cmd")
+ CP_GAP_PROP(dfs_clock, "cp-dfs-clock")
++CP_GAP_PROP(camcore, "cp-camcore")
+ CP_GAP_PROP(gap_adc_irq, "cp-adc-irq")
+ 
+ static bool cp_get_ospi_flash(Object *obj, Error **errp)
+@@ -11076,6 +11089,9 @@
+     object_class_property_set_description(oc, "cp-prc-ports",
+         "[model] E9599: map 0xF35A1000 (PRC0 AIC port page) as plain storage; busy bit 31 of +0x204/+0x284 "
+         "clears when the stop bit 30 is written; default: on (E9605), =off for a control");
++    object_class_property_add_bool(oc, "cp-camcore", cp_get_camcore, cp_set_camcore);
++    object_class_property_set_description(oc, "cp-camcore",
++        "Experimental CamCore frame events for the CP sensor source (default off)");
+     object_class_property_add_bool(oc, "cp-dfs-clock", cp_get_dfs_clock, cp_set_dfs_clock);
+     object_class_property_set_description(oc, "cp-dfs-clock",
+         "Latch CP SCU mode on GO with cp-scu-cmd (default off)");

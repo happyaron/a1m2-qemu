@@ -86,6 +86,10 @@ case "$action" in
             cp_opts="$cp_opts,cp-dfs-clock=on"
             shift
         fi
+        if [ "${1:-}" = "--camcore" ]; then
+            cp_opts="$cp_opts,cp-camcore=on"
+            shift
+        fi
         if [ "${1:-}" = "--feed" ]; then
             case "$2" in
                 /*) feed=$2 ;;
