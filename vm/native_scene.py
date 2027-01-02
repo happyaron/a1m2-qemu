@@ -118,7 +118,7 @@ class SceneNetwork(sema.AdamNetwork):
         self.cpu.mem_write(RESULT, scores)
 
 
-def verify_capture(trace, data, frame):
+def verify_capture(trace, data, frame, *, new_frame=False):
     observe.require_adam_command(trace)
     list_sha = sha256(data).digest()
     frame_sha = sha256(frame).digest()
@@ -135,13 +135,14 @@ def verify_capture(trace, data, frame):
     if (len(frame) != sema_frame.LEVEL0_BYTES or
             unpack_from("<3I", data, 0x78) != (source,) * 3 or
             (writes[0]["address"], writes[0]["bytes"], writes[0]["sha256"]) !=
-            (hex(source), len(frame), frame_sha.hex()) or trace["adam_frame"]["sha256"] != frame_sha.hex()):
+            (hex(source), len(frame), trace["adam_frame"]["sha256"]) or
+            (not new_frame and trace["adam_frame"]["sha256"] != frame_sha.hex())):
         raise ValueError("Scene frame differs from the captured Adam transfer")
     return list_sha, frame_sha
 
 
-def replay(trace, data, *, frame, exe, reply=None):
-    list_sha, frame_sha = verify_capture(trace, data, frame)
+def replay(trace, data, *, frame, exe, reply=None, new_frame=False):
+    list_sha, frame_sha = verify_capture(trace, data, frame, new_frame=new_frame)
     graph, graph_sha = sema.stock_graph(trace, 4)
     machine = SceneMachine(data, exe, frame)
     network = SceneNetwork(machine)
@@ -156,6 +157,7 @@ def replay(trace, data, *, frame, exe, reply=None):
                 input_sha256=network.input_sha256, result_sha256=result_sha.hex(),
                 scores=list(result[:SCORES]), output=dict(address=hex(RESULT), bytes=CAPACITY),
                 ack=ack, gpio_levels=machine.edges, stopped_at="hif_completion",
+                matches_capture=frame_sha.hex() == trace["adam_frame"]["sha256"],
                 pixel_processing=True, inference=True)
 
 
@@ -163,16 +165,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("descriptors", type=Path)
-    parser.add_argument("--feed", type=Path, required=True, help="Find the captured frame in an RGB24 feed")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--feed", type=Path, help="Find the captured frame in an RGB24 feed")
+    source.add_argument("--frame", type=Path, help="Run the same list on one new RGB24 frame")
     parser.add_argument("--reply", type=Path, help="New private reply file for the paired VM")
     args = parser.parse_args()
     trace = json.loads(args.report.read_text())
-    frame = sema_frame.recorded_frame(args.feed, trace)
+    frame = (sema_frame.recorded_frame(args.feed, trace) if args.feed else
+             sema_frame.level0(args.frame.read_bytes()))
     data = args.descriptors.read_bytes()
     scratch = sema.adam.ROOT / ".tmp"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch) as work:
-        result = replay(trace, data, frame=frame, exe=sema_host.build_simulator(work), reply=args.reply)
+        result = replay(trace, data, frame=frame, exe=sema_host.build_simulator(work),
+                        reply=args.reply, new_frame=bool(args.frame))
     print(json.dumps(result, indent=2))
 
 

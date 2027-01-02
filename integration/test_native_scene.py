@@ -70,6 +70,15 @@ class NativeSceneTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Scene list or command"):
             native_scene.verify_capture(trace, self.data, self.frame)
 
+    def test_new_frame_keeps_original_command_checks(self):
+        new_frame = bytes(len(self.frame))
+        with patch.object(native_scene.sema_host, "simulate_scene", return_value=bytes(13)):
+            report = native_scene.replay(self.trace, self.data, frame=new_frame, exe="test", new_frame=True)
+        self.assertFalse(report["matches_capture"])
+        self.assertEqual(report["frame_sha256"], sha256(new_frame).hexdigest())
+        with self.assertRaisesRegex(ValueError, "Scene list or command"):
+            native_scene.verify_capture(self.trace, self.data[:-1], new_frame, new_frame=True)
+
     def test_alternate_adam_frame_buffer(self):
         trace = deepcopy(self.trace)
         data = bytearray(self.data)
