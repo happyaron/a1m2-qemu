@@ -59,7 +59,7 @@ python3 -B vm/observe.py report "$trace_dir" --run "$run_dir" \
 
 Mask 7 includes the optional CamOutV route. Use mask 3 to compare without that route. Omit `--require-running-feed`, `--require-feed`, `--require-camcore` and `--require-opd-stream` for the no-source control. `--idt-sa` enables the SA peripheral independently of the IDT preload. The source is optional and needs frame-event bit 0. Use an immutable local file with no commas in its path. QEMU maps the file read-only and loops from index 0. A pending IIF interrupt retains the current frame until the guest acknowledges it. The `frame_feed` report samples the first eight latches, then powers of two. The feed check requires an acknowledged guest clock path plus increasing virtual timestamps and hashes matching two distinct source frames. A single still can loop but cannot pass the two-frame check.
 
-Check `cp_exception` in preview and report, and `cp_link_errors` in the report. A sensor can tick after a guest exception. A trace can also pass a stage check and record a later link failure. Use `loader1_writes` to see the first four writes to the upper RAM window and later samples at powers of two.
+Check `cp_exception` in preview and report, and `cp_link_errors` in the report. A sensor can tick after a guest exception. A trace can also pass a stage check and record a later link failure. Use `loader0_writes` and `loader1_writes` to see the first four writes to each upper RAM window and later samples at powers of two.
 
 Run the preview check **in the target shooting mode**. The read-only `cp-frame-sequence` property must advance by at least two during the sample, with up to five extra seconds for a slow host. Inspect `feed_window` alongside `iif_control`, which lists IIF offsets 0, 0x10 and 0x50. Movie P can disable the IIF start interrupt while CamV and SGC keep running. The sensor continues sampling independently in this case. Neither the live counter nor the file hashes establish guest pixel consumption.
 
@@ -167,3 +167,40 @@ The [device](../vm/camcore.h) models transfer timing only. It consumes the obser
 The observer hashes all 1,188 bytes at entry to the CP grid decoder. `opd_reads` pairs a decode with the most recent preceding write to that destination using the same host monotonic clock and SHA-256. It counts each write at most once and stops before sparse logging. `--require-opd-stream` requires two different source sequences and grid hashes, repeated native publication and exposure sequence changes. Use input that changes the brightness grid.
 
 [COMPUTED] On stock 4.00 in Movie P, the CP published 117 measurements and exposure changed sequence 116 times. All 57 matched reads in the dense sample also matched an independent calculation from the moving-square input. The guest alternated between `0x33dc1800` and `0x33dcb800`. All sampled masks were zero. The CP triggered PRC0 129 times with no corresponding interrupt.
+
+## Native frame queue
+
+To test [PRC0](../vm/prc_device.h), use the same stock profile and moving-square input as above. Rebuild both QEMU and the observer. Leave out `--prc` for the metering-only comparison. The PRC experiment requires a source and the board's default AIF port page.
+
+```sh
+vm/session.sh status
+vm/session.sh --adam --trace start --frame-events 7 --front-lens-off --idt --idt-sa --dfs-clock --camcore --prc --feed private/pair.rgb
+# Set run_dir and trace_dir from this boot. Enter shooting mode and inspect the display.
+vm/session.sh --adam --trace adc 1 4 0x150
+python3 -B vm/observe.py preview "$run_dir" --require-running-feed > private/prc-preview.json
+vm/session.sh --adam --trace key AF-ON --hold 3 --settle 2
+vm/session.sh --adam --trace key SHUTTER_HALF --hold 3 --settle 2
+vm/session.sh --adam --trace stop
+vm/session.sh status
+python3 -B vm/observe.py report "$trace_dir" --run "$run_dir" \
+  --require-af-keys --require-mount --require-idt --require-dfs --require-prc \
+  --require-opd-stream --require-feed private/pair.rgb > private/prc-report.json
+```
+
+[COMPUTED] Stock 4.00 writes five destination addresses at `0xf35a0128..138`, selects all levels at `+0x13c`, enables mask 6 at `+0x08` and starts the engine at `+0x110`. The interrupt table at `0xf6da60` maps INTID 117 to the handler at `0x282864`. The handler acknowledges status at `+0x04`. Cause 2 reaches the camera task, which calls the recognition sequence. The CP frame descriptor uses the `0x800000000` alias of the device addresses.
+
+| Level | Active pixels | Pitch in pixels | Offset in bytes |
+| --- | --- | --- | --- |
+| 0 | 640 × 360 | 640 | `0` |
+| 1 | 320 × 180 | 320 | `0x96000` |
+| 2 | 160 × 90 | 192 | `0xbb800` |
+| 3 | 80 × 45 | 128 | `0xc6c00` |
+| 4 | 40 × 22 | 64 | `0xca800` |
+
+[INFERRED, medium confidence] The allocation spacing is consistent with two bytes per pixel. The device uses limited-range UYVY, nearest-neighbor resizing of the full RGB frame and a 100 µs delay. Byte order, filtering, crop and latency have not been measured on hardware. Only this layout is modeled. The device checks every destination against RAM and the programmed offsets before writing, then raises the interrupt. The firmware owns the queue and all recognition decisions.
+
+[COMPUTED] The first four callbacks reached `frame_input` and `frame_enqueue`. An AP transfer to `0xfe0b3300` then stopped the link. Both the CP window table at `0xd88a60` and `DmmCfg.bin` at `0x17c` identify the first 5 MiB window at `0xfe000000`. Writes to either upper window now require the full transfer to fit in one directly writable RAM region. The link rejects transfers in the gap between them.
+
+[COMPUTED] With both windows available, the stock run recorded 181 PRC callbacks and 181 native frame inputs. All 56 queue attempts returned 1. The other 125 inputs followed the frame release path. The firmware dispatched one Adam wake request, received zero wake interrupts and entered timeout recovery once. There was no CP exception or link error. Both AF buttons reached the guest. This run used the default shooting settings and a moving square. No bird-eye submission was observed.
+
+`--require-prc` includes the CamCore check, requires repeated guest interrupt delivery and queue acceptance, and compares up to eight initial PRC writes against the native plane addresses, sizes and pitches. Inspect `wake_submit`, `wake_irq`, `driver_timeout`, `driver_salvage` and `bed_submit` separately. The isolated Adam wake replay supplies its own GPIO pulse. The next step is to trace the wake signal from the CP output to the Adam input and the return interrupt in the paired VM.

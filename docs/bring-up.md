@@ -35,6 +35,8 @@ The [observer](../vm/observe.c) reads guest execution and memory. The device mod
 
 [COMPUTED] The [stock frame-feed experiment](frame-feed.md#dfs-readiness-check) confirmed ongoing source ticks in Movie P. With the original clock controller the capture task returned early in DFS state 1. [Modeling clock readback](frame-feed.md#clock-readback) allowed the stock guest to send command 4, store state 2 and proceed to FDT and IDT updates. Use `--require-dfs` to check this path and `--require-opd-job` for a subsequent measurement. Each check applies only to its own stage. The camera-step enable belongs to an adjustment path and is insufficient evidence of preview readiness.
 
+[COMPUTED] The [CamCore model](frame-feed.md#camcore-frame-events) now allows the same guest to finish the transition. The [PRC0 experiment](frame-feed.md#native-frame-queue) reaches the native frame queue. A subsequent Adam wake request timed out in the paired VM. The separate GPIO replay above supplies its own pulse and cannot establish that the paired wake path works.
+
 ## Adapting this to another body
 
 Re-derive partition sizes, settings layout and transfer windows before enabling application checks. Record the firmware hashes and locate the relevant routines for the new revision before rebuilding the probes. Treat every table address, GPIO route and clock phase as model-specific until observed. A matching menu alone provides little evidence about sensor or AF behavior.

@@ -2,11 +2,11 @@
 
 A Linux lab for the ILCE-1M2 4.00 application processor (AP) and camera processor (CP). Boot a disposable camera, inspect the UI, trace dictionary registration and replay bird detection on your own images. The repository contains source code, emulator patches, tests and research notes. Bring your own unpacked firmware.
 
-**Current limit** — The paired guest reaches the UI and can register the neural networks with a modeled Adam peripheral. The [sensor source](docs/frame-feed.md) runs in Movie P. With `--dfs-clock` the stock camera processor passes DFS readiness and can submit a measurement job. Live preview remains unstable and native bird-eye AF is unverified. The RGB experiment uses a separate guest client and a host OpenVX simulator. It cannot measure physical camera frame rate, tracking or lens performance.
+**Current limit** — In Movie P the stock camera processor consumes synthetic brightness grids and [queues five-level frames](docs/frame-feed.md#native-frame-queue) for recognition. Its wake request to the modeled Adam accelerator times out. Native bird-eye AF remains unverified. The RGB diagnostic uses a separate guest client and a host OpenVX simulator. It cannot measure physical camera frame rate, tracking or lens performance.
 
 | Goal | Start here |
 | --- | --- |
-| Understand the architecture and last preview stall | [Bring-up notes](docs/bring-up.md) |
+| Understand the architecture and current stall | [Bring-up notes](docs/bring-up.md) |
 | Investigate native sensor delivery | [Frame feed](docs/frame-feed.md) |
 | Boot stock 4.00 and verify the guest dictionary | [Quick start](#quick-start) |
 | Test a separately prepared partition | [Custom profile](#custom-profile) |
@@ -28,6 +28,7 @@ tools/bootstrap.sh
 python3 -B -m unittest discover -s tests
 JOBS=4 vm/build.sh
 python3 -B -m unittest discover -s tests -p test_frame_device.py
+python3 -B -m unittest discover -s tests -p test_prc_device.py
 ```
 
 Bootstrap uses Git with sparse checkout support, curl, sha256sum and standard shell tools. It fetches the pinned [source dependencies](NOTICE.md) into ignored `references/` and verifies the QEMU archive. It does not fetch firmware or install the optional SDKs.
