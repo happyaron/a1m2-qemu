@@ -175,7 +175,7 @@ class PowerMachine:
                 return
             self.put(d, self.flags[a])
             self.flags[a] &= ~b
-        elif selector == 0x80300500 and c in (0, 0x11):
+        elif selector == 0x80300500 and c in (0, 0x11, 0x20):
             # Stop at the wait, run the installed ISR, then resume the waiting task.
             # The JNP driver's OR-and-clear wait uses a single-bit mask.
             if self.flags[a] & b != b:
@@ -185,6 +185,8 @@ class PowerMachine:
             self.put(d, self.flags[a])
             if c == 0x11:
                 self.flags[a] = 0
+            elif c == 0x20:
+                self.flags[a] &= ~b
         else:
             raise RuntimeError(f"Unsupported Adam service {selector:#x} at {pc - 4:#x}")
         cpu.reg_write(UC_ARM_REG_R0, result)
@@ -238,6 +240,8 @@ class PowerMachine:
             self.put(output, self.flags[ident])
             if mode == 0x11:
                 self.flags[ident] = 0
+            elif mode == 0x20:
+                self.flags[ident] &= ~mask
             cpu.reg_write(UC_ARM_REG_R0, 0)
             cpu.emu_start(cpu.reg_read(UC_ARM_REG_PC), adam.END, count=1_000_000)
             finished = cpu.reg_read(UC_ARM_REG_PC) == adam.END
