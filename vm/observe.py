@@ -617,6 +617,7 @@ WAKE_EVENTS = {event for event, _ in WAKE_SEQUENCE} | {"driver_timeout", "driver
 def events(path):
     counts, samples, totals, order = {}, {}, {}, []
     ec_writers, sensor_writers = {}, {}
+    eye_decision = {}
     handshake = []
     wake = []
     dfs = []
@@ -655,6 +656,13 @@ def events(path):
                      "vd_cam_result") and int(number) <= 64:
             clock.append((event, int(number), *values[:2]))
         sample = decode(event, values[:4], values[4:])
+        # A rejected crop can skip the thresholds entirely. Align the observed
+        # gates to their own converter output before indexing later scans.
+        if event in ("xed_peak_bits", "xed_threshold", "bird_left_min", "bird_right_min", "bird_invalid"):
+            eye_decision[event] = sample
+        elif event == "xed_output":
+            samples.setdefault("xed_decision", []).append(eye_decision)
+            eye_decision = {}
         # A release is also queued on a timeout. Preserve the intervening
         # shared GPIO and resource events, including their argument order.
         if ((event == "wake_submit" and not wake) or
@@ -1398,6 +1406,8 @@ if __name__ == "__main__":
                       help="Match the eye and body readbacks of a combined job to its worker report")
     read.add_argument("--require-bird-eye", action="store_true",
                       help="Require a valid Bird eye in the first CP publication after --require-xed")
+    read.add_argument("--require-bird-shift", type=Path, metavar="SECOND_JSON",
+                      help="Verify the next eye moved by the exact horizontal translation in --require-feed")
     read.add_argument("--require-xed", type=Path, metavar="JSON",
                       help="Verify the first Bird readback and successful CP result callback")
     read.add_argument("--require-detector-command", action="store_true",
@@ -1439,6 +1449,8 @@ if __name__ == "__main__":
             require_load(trace)
         if options.require_mixed and not options.require_xed:
             parser.error("--require-mixed requires --require-xed")
+        if options.require_bird_shift and not (options.require_bird_eye and options.require_feed):
+            parser.error("--require-bird-shift requires --require-bird-eye and --require-feed")
         if options.require_bird_eye and not options.require_xed:
             parser.error("--require-bird-eye requires --require-xed")
         if (options.require_bird_command or options.require_xed) and not options.require_scene:
@@ -1463,6 +1475,9 @@ if __name__ == "__main__":
                         trace, json.loads(options.require_mixed.read_text()))
                 if options.require_bird_eye:
                     trace["bird"]["published"] = bird_list.require_eye(trace)
+                if options.require_bird_shift:
+                    trace["bird"]["shift"] = bird_list.require_shift(
+                        trace, execution, json.loads(options.require_bird_shift.read_text()), options.require_feed)
             if options.require_detector_command:
                 trace["detector"] = detector_list.verify_capture(
                     trace, (options.trace / "detector-list.bin").read_bytes())

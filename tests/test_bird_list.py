@@ -1,6 +1,7 @@
 from hashlib import sha256
 from struct import pack_into, unpack
 import unittest
+from unittest.mock import Mock
 
 from vm import bird_list, observe
 
@@ -57,18 +58,52 @@ class BirdTests(unittest.TestCase):
         pack_into("<7I", self.params, 0x540 + 3 * 0x414, 7, 0, 0, 1, 4, 0xff24000, 0xc000)
         self.assertEqual(bird_list.decode(self.data, self.params)["graph_ids"], [7] * 4)
 
+    def test_skipped_decision_does_not_inherit_previous_crop_gates(self):
+        log = Mock()
+        output = "0 0 0 0 " + "0 " * 50
+        log.read_text.return_value = (
+            "10 0 bird_invalid 1 0 0 0 0 0\n"
+            f"11 0 xed_output 1 0 {output}\n"
+            f"12 0 xed_output 2 0 {output}\n"
+            "13 0 bird_invalid 2 0 1 0 0 0\n"
+            f"14 0 xed_output 3 0 {output}\n")
+        self.assertEqual(observe.events(log)["samples"]["xed_decision"],
+                         [dict(bird_invalid=0), {}, dict(bird_invalid=1)])
+
     def test_published_eye_needs_matching_valid_record(self):
         point = dict(score=1.0, x=320, y=180, visibility=255)
         record = dict(valid=True, target=2, left=point, right=point)
-        samples = dict(xed_output=[record] * 3, xed_publish=[dict(count=3, records=[record] * 3)],
-                       bird_invalid=[0], xed_peak_bits=[[1, 0, 1]],
-                       bird_left_min=[180], bird_right_min=[180], xed_threshold=[0.89])
+        gates = dict(bird_invalid=0, xed_peak_bits=[1, 0, 1],
+                     bird_left_min=180, bird_right_min=180, xed_threshold=0.89)
+        samples = dict(xed_output=[record] * 6, xed_publish=[dict(count=3, records=[record] * 3)] * 2,
+                       xed_decision=[gates, {}, {}, gates, {}, {}])
         trace = {"cp": {"samples": samples}}
         self.assertEqual(bird_list.require_eye(trace), dict(eye="left", **point))
-        for key, value in (("bird_invalid", [1]), ("bird_left_min", [256]), ("xed_publish", []),
-                           ("xed_peak_bits", [[0, 0, 1]])):
+        self.assertEqual(bird_list.require_eye(trace, 1), dict(eye="left", **point))
+        for key, value in (("bird_invalid", 1), ("bird_left_min", 256), ("xed_peak_bits", [0, 0, 1])):
+            samples["xed_decision"][3] = {**gates, key: value}
             with self.subTest(key=key), self.assertRaises(ValueError):
-                bird_list.require_eye({"cp": {"samples": {**samples, key: value}}})
+                bird_list.require_eye(trace, 1)
+        samples["xed_publish"].clear()
+        with self.assertRaises(ValueError):
+            bird_list.require_eye(trace)
+
+    def test_shift_checks_both_directions_and_every_overlapping_row(self):
+        row = bytes(range(256)) * 5
+        images = [row * 360, (row[60:] + bytes(60)) * 360]
+        eyes = [dict(eye="left", x=x, y=179) for x in (300, 270)]
+        self.assertEqual(bird_list.measure_shift(eyes, images)["dx"], -30)
+        self.assertEqual(bird_list.measure_shift(eyes[::-1], images[::-1])["dx"], 30)
+        with self.assertRaises(ValueError):
+            bird_list.measure_shift(eyes, images[::-1])
+        with self.assertRaises(ValueError):
+            bird_list.measure_shift(eyes, images[:1] * 2)
+        with self.assertRaises(ValueError):
+            bird_list.measure_shift(eyes[:1] * 2, images)
+        changed = bytearray(images[1])
+        changed[-61] ^= 1
+        with self.assertRaises(ValueError):
+            bird_list.measure_shift(eyes, [images[0], changed])
 
     def test_mixed_requires_both_copies_at_one_callback(self):
         digest = "87" * 32

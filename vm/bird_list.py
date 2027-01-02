@@ -3,10 +3,11 @@ from hashlib import sha256
 from struct import pack, unpack_from
 
 if __package__:
-    from . import detector_list
+    from . import detector_list, sema_frame
     from .prepare import SLOTS
 else:
     import detector_list
+    import sema_frame
     from prepare import SLOTS
 
 LIST = 0x10752600
@@ -80,35 +81,84 @@ def verify_capture(trace, directory):
 
 def require_delivery(trace, execution):
     """Grade transfer only. The keypoint converter can still reject every peak."""
-    bird = trace["bird"]
+    check_reply(trace["bird"], trace["xed"][:3], execution)
+
+
+def check_reply(bird, events, execution):
     frame = bird["frame_sha256"]
     result = execution["result_sha256"]
     if (any(execution[key] != bird[key] for key in ("list_sha256", "parameters_sha256", "frame_sha256")) or
             execution["graph_sha256"] != SLOTS[7]["sha256"] or execution["command"] != COMMAND or
             execution["ack"] != [*COMMAND[:3], 1] or execution["gpio_levels"] != [0] or
-            trace["xed"][:3] != [f"matched frame={frame} result={result}", "ack=1",
-                                 f"read bytes=1312 sha256={result}"]):
+            events != [f"matched frame={frame} result={result}", "ack=1",
+                       f"read bytes=1312 sha256={result}"]):
         raise ValueError("Missing matching three-region XED inference and readback")
 
 
-def require_eye(trace):
-    """Require a CP-validated in-frame Bird eye in the first published record."""
+def require_eye(trace, scan=0):
+    """Check the first record of a three-region publication against its own gates."""
     samples = trace["cp"]["samples"]
     published = samples.get("xed_publish", [])
-    output = samples.get("xed_output", [])
-    if (not published or not output or published[0]["count"] != 3 or
-            published[0]["records"] != output[:3] or not output[0]["valid"] or output[0]["target"] != 2 or
-            samples.get("bird_invalid", [])[:1] != [0]):
-        raise ValueError("Missing a valid Bird record in the first CP publication")
+    start = sum(p["count"] for p in published[:scan])
+    output = samples.get("xed_output", [])[start:start + 3]
+    decisions = samples.get("xed_decision", [])
+    if (len(published) <= scan or len(output) != 3 or published[scan]["count"] != 3 or
+            published[scan]["records"] != output or not output[0]["valid"] or output[0]["target"] != 2 or
+            len(decisions) <= start or decisions[start].get("bird_invalid") != 0):
+        raise ValueError(f"Missing a valid Bird record in CP publication {scan + 1}")
     record = output[0]
-    flags = samples["xed_peak_bits"][0]
+    gates = decisions[start]
+    if "xed_peak_bits" not in gates or "xed_threshold" not in gates:
+        raise ValueError("Missing peak flags or threshold for the published eye")
     for i, name in enumerate(("left", "right")):
         point = record[name]
-        if (flags[i] and point["visibility"] >= samples[f"bird_{name}_min"][0] and
-                point["score"] >= samples["xed_threshold"][0] and
+        minimum = gates.get(f"bird_{name}_min")
+        if (gates["xed_peak_bits"][i] and minimum is not None and
+                point["visibility"] >= minimum and point["score"] >= gates["xed_threshold"] and
                 0 <= point["x"] < 640 and 0 <= point["y"] < 360):
             return dict(eye=name, **point)
     raise ValueError("No in-frame Bird eye passed the observed CP thresholds")
+
+
+def require_shift(trace, first, second, feed):
+    """Verify an exact horizontal translation between the first two XED scans."""
+    writes = trace["adam_writes"]
+    scans = [i for i, w in enumerate(writes) if w["address"] == hex(LIST)]
+    done = [job for job in trace["cp"]["samples"]["adam_job_done"]
+            if job["target"] == "0x68ae15" and job.get("copies") and
+            job["copies"][0]["adam"] == "0xfff0000"]
+    if len(scans) < 2 or len(done) < 2 or scans[1] + 1 >= len(writes):
+        raise ValueError("Need two XED transfers and callbacks")
+    images = []
+    eyes = []
+    for n, execution in enumerate((first, second)):
+        i = scans[n]
+        frame, data, params = writes[i - 1:i + 2]
+        job = done[n]
+        if (frame["address"] != execution["source"] or frame["bytes"] != detector_list.FRAME_BYTES or
+                params["address"] != hex(PARAMS) or params["bytes"] != 0x2640 or
+                job["status"] != 0 or len(job["copies"]) != 1 or job["copies"][0]["bytes"] != 0x520 or
+                job.get("result_sha256") != execution["result_sha256"]):
+            raise ValueError("Missing matching Bird upload or completion")
+        check_reply(dict(frame_sha256=frame["sha256"], list_sha256=data["sha256"],
+                         parameters_sha256=params["sha256"]), trace["xed"][n * 3:n * 3 + 3], execution)
+        images.append(sema_frame.find_frame(feed, frame["sha256"]))
+        eyes.append(require_eye(trace, n))
+    return measure_shift(eyes, images)
+
+
+def measure_shift(eyes, images):
+    a, b = eyes
+    dx = b["x"] - a["x"]
+    if (a["eye"] != b["eye"] or a["y"] != b["y"] or not dx or dx % 2 or
+            images[0] == images[1]):
+        raise ValueError("Expected distinct frames and an even horizontal eye displacement")
+    # Compare complete shared UYVY pairs, excluding only the newly exposed strip.
+    left, right = images if dx > 0 else reversed(images)
+    skip = 2 * int(abs(dx))
+    if any(left[i:i + 1280 - skip] != right[i + skip:i + 1280] for i in range(0, len(left), 1280)):
+        raise ValueError("Published eye displacement differs from the input translation")
+    return dict(dx=dx, eyes=eyes, frames=[sha256(image).hexdigest() for image in images])
 
 
 def require_mixed(trace, execution):
