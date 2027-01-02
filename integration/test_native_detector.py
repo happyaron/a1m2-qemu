@@ -1,4 +1,4 @@
-"""Exercise captured slot 18 bindings and the JNP wait without accepting an IRQ."""
+"""Exercise the captured detector wait and modeled JNP continuation."""
 from copy import deepcopy
 from hashlib import sha256
 import json
@@ -47,3 +47,30 @@ class DetectorTests(unittest.TestCase):
         with patch.object(sema_host, "run_stock") as run, self.assertRaises(ValueError):
             native_detector.replay(trace, self.packet, feed=self.feed, exe="test")
         run.assert_not_called()
+
+    def test_irq_drives_native_crops_and_completion(self):
+        outputs = [bytearray(n) for n in detector_list.DETECTOR_OUTPUT_SIZES]
+        # Plane 4 uses threshold group 2. The eight crop invocations consume
+        # actual modeled image bytes, but their SDK results are mocked here.
+        outputs[2][4 * 1872 + 52 * 22 + 5] = 32
+        classifiers = []
+
+        def run(_exe, slot, _graph, inputs, lengths, sizes):
+            if slot == 18:
+                return list(map(bytes, outputs)), 0
+            self.assertEqual((slot, lengths, sizes), (14, (0x1800,), (64,)))
+            self.assertEqual(len(inputs[0]), 0x1800)
+            result = bytes([len(classifiers) + 1]) * 64
+            classifiers.append(result)
+            return [result], 0
+
+        with patch.object(sema_host, "run_stock", side_effect=run):
+            report = native_detector.replay(self.trace, self.packet, feed=self.feed, exe="test", finish=True)
+        self.assertEqual(report["jnp"]["counts"], [0] * 4 + [1] + [0] * 15)
+        self.assertEqual(report["jnp"]["peak_words"], 1)
+        self.assertEqual(report["executed_graphs"], [18] + [14] * 8)
+        self.assertEqual([stage["irq"] for stage in report["stages"]], [141, 140] * 9)
+        self.assertEqual(report["ack"], [*detector_list.COMMAND[:3], 1])
+        self.assertEqual(report["gpio_levels"], [0])
+        self.assertEqual(report["stopped_at"], "hif_completion")
+        self.assertEqual(report["results"][1]["sha256"], sha256(bytes(16) + b"".join(classifiers)).hexdigest())
