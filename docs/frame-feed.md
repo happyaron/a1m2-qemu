@@ -272,3 +272,72 @@ python3 -B vm/native_detector.py "$trace_dir/verified.json" \
 [COMPUTED] The CP returned success from the second standby request and issued another wake. The [check](../vm/detector_list.py) matches the next 460,800-byte upload to the latest PRC write, checks both copy callbacks and compares the private 10,336-byte list to the bus digest. The CP sent `[0, 0x10550c00, 0x74, 0]`. The length covers the count and fourteen 8-byte entries. The parameters follow that header in Adam memory. A successful bus receipt and launch can be followed by a timeout because the device has no reply for this list.
 
 For the optional integration tests, set `A1M2_DETECTOR_TRACE` to the directory containing `verified.json` and `detector-list.bin`, and `A1M2_DETECTOR_FEED` to the original RGB24 file. The tests exercise the native control path with synthetic output planes. The [standalone command](recognition.md#second-frame-and-peak-processing) above runs the compiled graph.
+
+## Run the Bird worker
+
+Use stock 4.00 inputs and the [first-frame procedure](#replay-the-first-frame) for segmentation and scene replies. Both frame banks can occur. For a different single image use `--frame private/one.rgb` in place of `--feed` with both native scripts and regenerate the replies for each captured bank. This preserves the captured commands, marks a changed frame in the report and binds each new reply to the new image. Concatenate the replies into `private/frame.reply`. Keep the original reports for comparison.
+
+The Bird profile changes the AP startup preference for Recognition Target. The ordinary menu changed BK4 item `0x02cf03a7` from 1 to 4. The separate AP RAM preload differs by one byte at `0x9e10a`. The CP settings volume, executable images and network dictionary remain stock.
+
+```sh
+python3 -B vm/prepare.py --bird
+vm/build.sh
+python3 -B vm/observe.py build
+vm/session.sh --bird --adam --trace start --frame-events 3 --front-lens-off \
+  --idt --idt-sa --dfs-clock --camcore --prc --sema-reply private/frame.reply \
+  --bird-worker --feed private/one.rgb
+```
+
+Use the same `--bird --adam --trace` flags for each UI action and for `stop`. Inspect each screenshot before proceeding. Finish setup and enter shooting. In the initial Movie Intelligent Auto screen, recognition ran automatically. AF-ON can display a mode exclusion. A key interrupt alone does not establish AF activation.
+
+For a complete report, stop with `vm/session.sh --bird --adam --trace stop --drain`. This lets the CP finish an outstanding host computation and flush the observation plugin before session cleanup. The monitor wait has a 300-second timeout. An immediate stop during a calculation can leave the CP log without final counters and the strict checks will reject it.
+
+The opt-in worker requires the same Python, firmware, compiler and SDK environment as the offline tools. On an unmatched XED launch QEMU supplies the resident list, parameter transfer and UYVY plane to [bird_replay.py](../vm/bird_replay.py) in a private `xed-*` subdirectory of the trace. The CP pauses during the host calculation. QEMU checks the returned command, ACK, SHA-256 of the concatenated transfers, stock graph, frame and result before signaling completion. Matching later launches can reuse the result. A simulator error leaves the command pending. The worker supports one to eight XED crops and the observed XED-then-XHD layout. It caches identical graph inputs under the private trace directory. Host elapsed time cannot measure camera throughput.
+
+Use the trace and VM directories printed at startup. Select the graph reports corresponding to the first frame bank and the first worker's `result.json`. Without `--bird-worker`, omit `--require-xed` and use `--require-bird-command` for a capture-only run.
+
+```sh
+python3 -B vm/observe.py report "$trace_dir" --run "$run_dir" \
+  --require-sema "$seg_json" --require-scene "$scene_json" \
+  --require-xed "$xed_json" > "$trace_dir/verified.json"
+```
+
+The Bird check matches the AP selection with CP message `0x41030005`, target 2, tuning pointer `0x1739540`, the second PRC frame, the two DMA writes, CP queue, SPI and command launch. The XED check additionally requires a successful CP callback with the same result digest at the requested destination. Add `--require-bird-eye` to require a valid, in-frame Bird eye in the first record of the initial three-region publication. It compares the converted records with the CP publication buffer and checks the observed score, visibility and final validity branch. A run with a later acquisition can still have valid eyes. Inspect `cp.samples.xed_output` and `cp.samples.xed_publish` for the complete sequence.
+
+For a combined list, add `--require-mixed "$mixed_json"` using the corresponding worker report. This checks both stock graph identities, the list and parameter transfer hashes, the combined result and both destinations at one successful CP callback. Each request directory contains `request.bin`, `result.json` and `result.reply` after a successful execution. Use `graph_ids` and `parameters_sha256` in the report to distinguish requests. A pending request at shutdown can leave an incomplete directory.
+
+For offline replay, save the verified JSON beside the captured transfers. The following command processes the captured feed once and runs the native scheduler with each frame-bank binding. Append these replies to the matching segmentation and scene replies to avoid waiting for simulation inside QEMU.
+
+```sh
+python3 -B vm/bird_replay.py --capture "$trace_dir/verified.json" private/one.rgb private/eyes
+cat private/frame.reply private/eyes/xed-*.reply > private/bird.reply
+```
+
+All request files, replies, tensors, input frames and VM logs belong in ignored private directories.
+
+### Check a horizontal displacement
+
+Start with a single RGB24 image that gives a valid eye in the first crop. This example moves every row 60 pixels right, fills the exposed strip with the leftmost pixel, and writes a repeating A, B, B, A feed.
+
+```sh
+python3 -B - <<'PY'
+from pathlib import Path
+a = Path("private/one.rgb").read_bytes()
+rows = [a[i:i+1920] for i in range(0, len(a), 1920)]
+b = b"".join(row[:3] * 60 + row[:-180] for row in rows)
+Path("private/right.rgb").write_bytes(b)
+Path("private/step.rgb").write_bytes(a + b + b + a)
+PY
+```
+
+Prepare segmentation and scene replies for both images at both banks and concatenate them. Use the Bird worker with that reply file and `--feed private/step.rgb`. After two `xed_publish` events, stop with `--drain`. Identify the reports by comparing their frame and transfer hashes with the trace, in launch order. The initial segmentation and first eye command can use different images.
+
+```sh
+python3 -B vm/observe.py report "$trace_dir" --run "$run_dir" \
+  --require-sema "$seg_json" --require-scene "$scene_json" \
+  --require-feed private/step.rgb --require-bird-eye \
+  --require-xed "$first_xed_json" --require-bird-shift "$second_xed_json" \
+  > "$trace_dir/verified.json"
+```
+
+This check is specific to exact horizontal steps by an even number of pixels. Each of the first two three-region scans must pass its own Bird decision and match its transfer hashes, simulator result and CP readback. The verifier checks the same eye and row, derives the signed displacement, and compares every overlapping UYVY pair in the uploaded images. The CP can skip feed ticks. Repeated input, a missing detection or a change of target fails the check. A pass demonstrates two localizations, without establishing identity tracking between them.

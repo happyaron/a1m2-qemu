@@ -131,7 +131,7 @@ The [scene replay](../vm/native_scene.py) checks the 1,232-byte list against the
 
 ### Second frame and peak processing
 
-Use the [paired capture](frame-feed.md#check-the-next-launch) to run [native_detector.py](../vm/native_detector.py). It verifies the stock slot 18 and 14 spans against the load request and local dictionary before replay. The CP submitted one slot 18 descriptor and eight slot 14 crop descriptors. Only slot 18 has executed in this experiment.
+Use the [paired capture](frame-feed.md#check-the-next-launch) to run [native_detector.py](../vm/native_detector.py). It verifies the stock slot 18 and 14 spans against the load request and local dictionary before replay. With the default Human target the CP submitted one slot 18 descriptor and eight slot 14 crop descriptors. The separate [Bird profile](frame-feed.md#run-the-bird-worker) requests a different list.
 
 [COMPUTED] Slot 18 uses NBG version `0x10016`. The external parser accepts through `0x10014`. The pinned 6.4.14 OpenVX importer accepts the original file. Its metadata API reports one 416 × 288 × 3 input and twelve outputs on a 52 × 36 grid. The native Adam worker programs a resize and planar conversion. The same area averaging and Q11 assumptions used for the scene graph apply here.
 
@@ -146,4 +146,33 @@ Use the [paired capture](frame-feed.md#check-the-next-launch) to run [native_det
 | Four bytes at `0x03003028` | 139, 44, 22, 174 |
 | Scratch pointer | `0x0ffccc80` |
 
-The CPU is waiting for the peak-processing device. The replay stops with `stopped_at=jnp_start` and a null acknowledgment. The threshold comparisons, peak grouping and result packing for this mode remain open. The [XED experiment](../vm/native_jnp.py) models different 32 × 32 inputs. Its single-maximum rule has no validation for this mode. Running a bird photograph through this list does not establish selection of bird body and eye slots 8 and 7.
+By default, the replay stops at the peak-processing device with `stopped_at=jnp_start` and a null acknowledgment. With `--finish`, the modeled peak device supplies IRQ 95. The native worker then runs eight slot 14 classifiers, completes the command and packs results. Peak grouping, placement and crop filtering remain approximations. The [XED experiment](../vm/native_jnp.py) models different 32 × 32 inputs. Its single-maximum rule has no validation for this mode. Running a bird photograph through this list does not establish selection of bird body and eye slots 8 and 7.
+
+### Bird mode in the paired camera
+
+[COMPUTED] Setting the ordinary Recognition Target preference to Bird changed the live scheduling path. With the [Bird profile](frame-feed.md#run-the-bird-worker), the AP supplied 4 and the CP applied 2. Stock 4.00 first issued segmentation and scene analysis. The initial XED list contained three resizes, three slot 7 executions and a JNP peak search. Its crop plan had already been prepared before the segmentation result. We saw no slot 8 prerequisite for this first scan.
+
+The worker runs the original Adam command handler, native scheduler, stock 6.4.14 simulator calls and native result packer. The CP receives the result through its own SSI and DMA paths. The area filter, edge padding, Q11 conversion and strongest-cell peak model remain approximations. The emulator supplies no eye coordinates directly to the CP. It runs without a lens. Earlier control tests used different isolated crop geometry.
+
+[COMPUTED] Three framings of the same local pigeon photograph gave different results. The original 3840 × 2560 RGB image had SHA-256 `1cdac237ececf564aabe1caceb2d57836db1645f0ebb0e424628cb1d3541043f`. Crop endpoints are exclusive. The cropped frames used bilinear sampling to 640 × 480 and the virtual PRC produced 640 × 360 UYVY. Each session used one repeated frame.
+
+| Input | First three-region scan | Later observation |
+| --- | --- | --- |
+| Wide view | All nine peak counts were zero | CP published three invalid records |
+| (1370, 1340) to (2250, 2000) | Two eye peaks passed, the third point failed and the Bird invalidator rejected the record | A four-region search published two valid records with the same left eye at (344, 136) |
+| (1546, 1402) to (2074, 1798) | Left eye and third point passed, valid target 2 at (372, 157) | The same point recurred on the other frame bank. The CP then scheduled a 176 × 176 region centered at (372, 156) |
+
+[COMPUTED] On the tight frame the first two CP publications had a left-eye score of 1.0 and visibility 255. The score threshold was 0.8906 and the visibility minimum was 180. The right-eye score was 0.8095 and the third point scored 0.9048. The measured pass bits were [1, 0, 1]. The CP's Bird-specific validity function returned zero for invalidation. The eye coordinates select RGB pixel (372, 210) in the feed, inside the visible pupil. The next adaptive search also produced a valid record, with target code 1. Counting every valid keypoint as a Bird hit would overstate persistence.
+
+[COMPUTED] The combined requests in both close views had six entries. The CP supplied one XED resize, slot 7 and JNP, then one XHD resize, slot 8 and the XHD postprocessor. Only entries covered by the count are active. The reused command buffer retained stale entries after the list. Other scans may schedule these graphs differently.
+
+[COMPUTED] On a fresh boot with the tight crop, the CP received 544 eye bytes at `0x34d86140` and 608 body bytes at `0x34d8a5e0` in one successful callback. The digest across the two buffers matched the native worker result. The CP read a body count of two. The combined scan and the subsequent four-region scan yielded no valid eye. The first two scans establish repeated detection on the same frame. They do not establish a persistent lock.
+
+### Two-position test
+
+[COMPUTED] We used the tight crop for two [horizontal displacement tests](frame-feed.md#check-a-horizontal-displacement). The worker reused simulator tensors only for identical graph and input hashes. The first three-region scan in each run returned a valid left eye at (372, 157) in the 640 × 360 plane.
+
+* With a 30-pixel step left, the left peak moved two heatmap cells. The third point fell below the CP threshold. The pass bits were [1, 0, 0] and the second publication contained no valid eye.
+* We screened four more shifts with the stock slot 7 simulator and chose a 60-pixel step right as a positive control. The CP processed frame sequences 1636 and 1638 for the first two eye scans. It published (432, 157) on the second scan. Both left eyes scored 1.0 with visibility 255, pass bits [1, 0, 1] and a successful Bird validity check. The CP buffers matched both native readbacks. All 580 overlapping columns matched on all 360 rows after the displacement.
+
+[COMPUTED] In that positive control four of six slot 7 inputs came from a prefilled simulator cache. The worker ran the other two on demand. Both the input and the selected success case were controlled, so these observations cannot estimate detection rates, general tracking performance or focusing speed. No lens or focus actuator was attached.
