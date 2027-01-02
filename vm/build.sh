@@ -11,6 +11,7 @@ unset QEMU_SRC
 export JOBS="${JOBS:-10}"
 export VM_DIR="$PWD/../../vm"
 # Keep the upstream machine and patch installation, with a bounded Linux build.
+# The session monitor needs Pixman for screendump, even on a headless host.
 # Expand these variables in the child shell after applying the upstream script edits.
 # shellcheck disable=SC2016
 sed -e 's/^ninja -j.* qemu-system-aarch64$/ninja -j"$JOBS" qemu-system-aarch64/' \
@@ -19,7 +20,8 @@ sed -e 's/^ninja -j.* qemu-system-aarch64$/ninja -j"$JOBS" qemu-system-aarch64/'
 if ! (cd "$SRC" && patch -R -p1 --dry-run -sf < "$VM_DIR/sensor-bus.patch" >/dev/null); then\
     (cd "$SRC" && patch -p1 -f < "$VM_DIR/sensor-bus.patch")\
 fi' \
-    -e 's/--enable-plugins$/--enable-plugins --disable-debug-info --disable-download --disable-slirp --extra-cflags="${CPPFLAGS:-}" --extra-ldflags="${LDFLAGS:-}"/' \
+    -e 's/^\[ -f build.ninja \]/[ -f build.ninja ] \&\& grep -q "^#define CONFIG_PIXMAN" config-host.h/' \
+    -e 's/--enable-plugins$/--enable-plugins --enable-pixman --disable-debug-info --disable-download --disable-slirp --extra-cflags="${CPPFLAGS:-}" --extra-ldflags="${LDFLAGS:-}"/' \
     build.sh | sh -s
 
 sh "$VM_DIR/../tools/session-scripts.sh" "$PWD" "$PWD/inputs"
