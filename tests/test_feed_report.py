@@ -96,12 +96,16 @@ class FeedReportTests(unittest.TestCase):
         (run / "cp/cp-uart.log").write_text("Running Task: CAM_VD_SEQUENCE (tid:0xad)\r\n"
                                             "[Exception Syndrome]\r\ncause: 4(data abort)\r\n")
         (run / "cp/qemu.out").write_text(
+            "cp-loader0: write=1 address=0xfe0b3300 bytes=3840\n"
             "cp-loader1: write=1 address=0xfe98a000 bytes=3840\n"
+            "cp-prc: completed=1 sequence=93 base=0x2040000\n"
             "a6700-cp-link: ERROR: example\n"
             "cp-frame-events: phase 1 clocks, delay 2 ns, period 3 ns\n" + self.log)
         report = observe.report(trace_dir, run)
         self.assertEqual(report["cp_exception"], {"task": "CAM_VD_SEQUENCE", "cause": "4(data abort)"})
         self.assertEqual(report["cp_link_errors"], ["example"])
+        self.assertEqual(report["loader0_writes"], [{"write": 1, "address": "0xfe0b3300", "bytes": 3840}])
+        self.assertEqual(report["prc_completions"], [{"completed": 1, "sequence": 93, "base": "0x2040000"}])
         self.assertEqual(report["loader1_writes"], [{"write": 1, "address": "0xfe98a000", "bytes": 3840}])
         self.assertEqual(report["frame_feed"], self.trace["frame_feed"])
         self.assertEqual(report["frame_events"]["timing"][0]["period_ns"], 3)

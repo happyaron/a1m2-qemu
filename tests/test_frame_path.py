@@ -192,6 +192,37 @@ class CameraProbeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 observe.require_camcore(bad)
 
+    @patch.object(observe, "require_camcore")
+    def test_prc_requires_rotating_matching_planes_and_enqueue(self, camcore):
+        order = ["prc_start", "prc_submit", "prc_trigger", "prc_irq", "prc_irq_status",
+                 "prc_callback", "prc_value", "face_sequence", "frame_sync",
+                 "frame_input", "frame_enqueue", "frame_enqueue_return"]
+        samples = {"prc_irq_status": [2, 2], "prc_callback": [2, 2], "prc_value": [2, 2],
+                   "frame_enqueue_return": [1, 1], "frame_input": []}
+        trace = {"cp": {"first_hits": order, "hits": dict.fromkeys(order, 2), "samples": samples},
+                 "prc_completions": []}
+        for index, base in enumerate((0x2000000, 0x2100000), 1):
+            payload = []
+            for level, (offset, pitch) in enumerate(zip((0, 0x96000, 0xbb800, 0xc6c00, 0xca800),
+                                                       (640, 320, 192, 128, 64))):
+                height = (360 >> level) << 16
+                payload.extend((base + offset, 8, height | pitch, height | (640 >> level)))
+            payload.extend((0, index, index << 8, 0, 4, 0))
+            samples["frame_input"].append(observe.decode("frame_input", [0] * 4, payload))
+            trace["prc_completions"].append({"completed": index, "sequence": 72 + index, "base": hex(base)})
+        observe.require_prc(trace)
+        camcore.assert_called_once_with(trace)
+        for name in ("prc_callback", "frame_enqueue_return"):
+            with patch.dict(samples, {name: [0, 0]}), self.assertRaises(ValueError):
+                observe.require_prc(trace)
+        second = trace["prc_completions"][1]
+        for change in ({"sequence": 73}, {"base": "0x2000000"}, {"base": "0x2100100"}):
+            with patch.dict(second, change), self.assertRaises(ValueError):
+                observe.require_prc(trace)
+        samples["frame_input"][1]["pitch"][3] = 80
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            observe.require_prc(trace)
+
     def test_capture_refresh_keeps_arm_poll_and_signal_distinct(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as work:
             log = Path(work) / "cp.log"

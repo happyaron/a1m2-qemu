@@ -384,6 +384,8 @@ def decode(event, registers, words):
         return registers[0]
     if event == "frame_input" and len(words) == 26:
         return {"planes": [hex(words[i] | words[i+1] << 32) for i in range(0, 20, 4)],
+                "pitch": [words[i] & 0xffff for i in range(2, 20, 4)],
+                "size": [[words[i] & 0xffff, words[i] >> 16] for i in range(3, 20, 4)],
                 "buffer_handle": hex(words[21]), "frame_id": words[22] & 0xffff,
                 "selector": words[24]}
     if event == "frame_inhibit":
@@ -586,10 +588,11 @@ def report(directory, run):
         result["prc"] = "cp-prc=on" in cmd
         result["cp_exception"] = cp_exception(run)
         result["cp_link_errors"] = re.findall(r"^a6700-cp-link: ERROR: (.*)$", log, re.M)
-        result["loader1_writes"] = [
-            {"write": int(n), "address": addr, "bytes": int(length)}
-            for n, addr, length in re.findall(
-                r"^cp-loader1: write=(\d+) address=(0x[0-9a-f]+) bytes=(\d+)$", log, re.M)]
+        for window in ("loader0", "loader1"):
+            result[window + "_writes"] = [
+                {"write": int(n), "address": addr, "bytes": int(length)}
+                for n, addr, length in re.findall(
+                    rf"^cp-{window}: write=(\d+) address=(0x[0-9a-f]+) bytes=(\d+)$", log, re.M)]
         result["frame_feed"] = feed_ticks(log)
         result["opd_completions"] = opd_completions(log)
         result["opd_reads"] = opd_reads(result["opd_completions"],
@@ -860,6 +863,37 @@ def require_opd_stream(trace):
         raise ValueError("Missing native OPD publication or exposure sequence change")
 
 
+def require_prc(trace):
+    """Verify the PRC callback chain and compare actual queued frame descriptors."""
+    require_camcore(trace)
+    cp = trace["cp"]
+    steps = ["prc_start", "prc_submit", "prc_trigger", "prc_irq", "prc_irq_status",
+             "prc_callback", "prc_value", "face_sequence", "frame_sync",
+             "frame_input", "frame_enqueue", "frame_enqueue_return"]
+    if ([hit for hit in cp["first_hits"] if hit in steps] != steps or
+            any(cp["hits"][hit] < 2 for hit in steps)):
+        raise ValueError("Missing repeated PRC interrupt and native frame submission")
+    samples = cp["samples"]
+    for name, value in (("prc_irq_status", 2), ("prc_callback", 2), ("prc_value", 2),
+                        ("frame_enqueue_return", 1)):
+        if samples[name][:2] != [value, value]:
+            raise ValueError(f"Unexpected PRC or queue result at {name}")
+    writes = trace["prc_completions"][:8]
+    frames = samples.get("frame_input", [])[:len(writes)]
+    if (len(frames) < 2 or len({row["base"] for row in writes[:len(frames)]}) < 2 or
+            len({frame["frame_id"] for frame in frames}) < 2):
+        raise ValueError("No rotating PRC buffers and frame IDs")
+    last = 0
+    for index, (write, frame) in enumerate(zip(writes, frames), 1):
+        base = 0x800000000 + int(write["base"], 16)
+        planes = [hex(base + off) for off in (0, 0x96000, 0xbb800, 0xc6c00, 0xca800)]
+        if (write["completed"] != index or write["sequence"] <= last or
+                frame["planes"] != planes or frame["pitch"] != [640, 320, 192, 128, 64] or
+                frame["size"] != [[640 >> i, 360 >> i] for i in range(5)]):
+            raise ValueError(f"PRC output and native frame {index} disagree")
+        last = write["sequence"]
+
+
 def require_mount(trace):
     """Check both sides of the empty-mount Front exchange in the running CP."""
     cp = trace["cp"]
@@ -1062,6 +1096,8 @@ if __name__ == "__main__":
                       help="Require a matching SCU mode, native fixed notification and capture continuation")
     read.add_argument("--require-camcore", action="store_true",
                       help="Require repeated native L0 delivery without layer errors or a CP stop")
+    read.add_argument("--require-prc", action="store_true",
+                      help="Require CamCore, PRC completion and matching native frame descriptors")
     read.add_argument("--require-opd-job", action="store_true",
                       help="Require native OPD dispatch and a device grid write in --run")
     read.add_argument("--require-opd-stream", action="store_true",
@@ -1089,7 +1125,9 @@ if __name__ == "__main__":
             require_frame_clock(trace)
         if options.require_dfs:
             require_dfs(trace)
-        if options.require_camcore:
+        if options.require_prc:
+            require_prc(trace)
+        elif options.require_camcore:
             require_camcore(trace)
         if options.require_opd_stream:
             require_opd_stream(trace)

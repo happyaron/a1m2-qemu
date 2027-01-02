@@ -73,8 +73,8 @@
  }
  
 +/* ILCE-1M2 tomco.txt maps 0x33000000..0x7fffffff as DRAM.
-+ * The stock camera also sends data to cp.loader1 (0xfe98a000).
-+ * This window is backed by RAM only when cp-loader is enabled.
++ * Stock shooting transfers target cp.loader0 and cp.loader1,
++ * backed by RAM only when cp-loader is enabled.
 + * Accept only spans backed by a single RAM region in the actual machine.
 + */
 +static bool a7m4_cp_gen_ram(uint64_t pa, uint32_t len, bool write)
@@ -83,8 +83,8 @@
 +    MemoryRegion *mr;
 +
 +    if (!cp_range_inside(pa, len, 0, 0x80000000ULL) &&
-+        !(write && cp_range_inside(pa, len, cp_loader_ram[1].base,
-+                                   cp_loader_ram[1].size))) {
++        !(write && (cp_range_inside(pa, len, cp_loader_ram[0].base, cp_loader_ram[0].size) ||
++                    cp_range_inside(pa, len, cp_loader_ram[1].base, cp_loader_ram[1].size)))) {
 +        return false;
 +    }
 +    RCU_READ_LOCK_GUARD();
@@ -165,16 +165,18 @@
              cp_link_failf(l, "generic WRITE CP_DRAM PA 0x%" PRIx64 " len %u "
                            "is outside CP DRAM", pa[i], len[i]);
              return false;
-@@ -532,6 +561,14 @@
+@@ -532,6 +561,16 @@
                            "failed (not RAM? cp-dram-window off?)", pa[i], len[i]);
              return false;
          }
-+        if (pa[i] >= cp_loader_ram[1].base) {
-+            static unsigned writes;
++        if (pa[i] >= cp_loader_ram[0].base) {
++            static unsigned writes[ARRAY_SIZE(cp_loader_ram)];
++            unsigned window = pa[i] >= cp_loader_ram[1].base;
++            unsigned count = ++writes[window];
 +
-+            if (++writes <= 4 || is_power_of_2(writes)) {
-+                error_printf("cp-loader1: write=%u address=0x%" PRIx64 " bytes=%u\n",
-+                             writes, pa[i], len[i]);
++            if (count <= 4 || is_power_of_2(count)) {
++                error_printf("cp-loader%u: write=%u address=0x%" PRIx64 " bytes=%u\n",
++                             window, count, pa[i], len[i]);
 +            }
 +        }
          data += len[i];
