@@ -34,8 +34,8 @@ OUTPUT_CAPACITIES = (4, 3072, 4, 4)
 
 # Private synthetic VIP handles in the ARM replay's scratch mapping.
 NETWORK_HANDLE = adam.MANAGER + 0x800
-# Slot 18 binds one input and twelve output tensors simultaneously.
-BUFFER_OBJECTS = tuple(adam.MANAGER + 0x1000 + index * 0x48 for index in range(13))
+# Slot 8 binds one input and twenty-one output tensors simultaneously.
+BUFFER_OBJECTS = tuple(adam.MANAGER + 0x1000 + index * 0x48 for index in range(22))
 
 
 class AdamNetwork:
