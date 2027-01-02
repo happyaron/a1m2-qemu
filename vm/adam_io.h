@@ -9,7 +9,7 @@
 
 static struct {
     uint32_t first, bytes, transfers, sema_source;
-    bool captured, scene_captured;
+    bool captured, scene_captured, detector_captured;
     uint8_t frames[2 * 0x258000];
     uint8_t work[0x10757600 - 0x10496000];
 } cp_adam_io;
@@ -63,6 +63,14 @@ static void cp_adam_io_flush(void)
         cp_adam_io.scene_captured = true;
         if (path && !g_file_set_contents(path, (const char *)cp_adam_io_at(addr, bytes), bytes, NULL)) {
             error_report("adam-dma: cannot save the first scene list");
+        }
+    }
+    if (!cp_adam_io.detector_captured && addr == 0x10550c00 && bytes == 0x2860) {
+        const char *path = g_getenv("ILCE_VM_ADAM_DETECTOR");
+
+        cp_adam_io.detector_captured = true;
+        if (path && !g_file_set_contents(path, (const char *)cp_adam_io_at(addr, bytes), bytes, NULL)) {
+            error_report("adam-dma: cannot save the first detector list");
         }
     }
     cp_adam_io.bytes = 0;

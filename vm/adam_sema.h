@@ -124,7 +124,7 @@ static unsigned cp_adam_reply_size(uint32_t addr)
         ((addr == CP_ADAM_FE_BASE && cp_adam.phase != ADAM_WAKE) ||
          (addr == CP_ADAM_RESULT && cp_adam.phase == ADAM_LOAD) ||
          (addr == CP_ADAM_FE_BASE + 0x50 && cp_adam.phase == ADAM_WAKE &&
-          cp_adam.sema_phase == SEMA_FIRST && !cp_adam.step))) {
+          ((!cp_adam.step && cp_adam.sema_phase == SEMA_FIRST) || cp_adam.scene_down)))) {
         return 16;
     }
     return 0;
